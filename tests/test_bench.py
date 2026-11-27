@@ -49,8 +49,11 @@ class Steps(unittest.TestCase):
         self.assertEqual(laptop, ['build', 'copy', 'lane:pg_basebackup-r1', 'lane:pg_basebackup-r2', 'lane:pgdelta-r1',
                                   'lane:pgdelta-r2', 'publish'])
         cloud = steps.plan(config.load({'where': 'gcp', 'methods': ['pg_basebackup']}))
-        self.assertEqual([s['id'] for s in cloud], ['vms', 'install', 'build', 'copy', 'lane:pg_basebackup', 'delete'])
+        self.assertEqual([s['id'] for s in cloud], ['vms', 'install', 'calibrate', 'build', 'copy',
+                                                    'lane:pg_basebackup', 'delete', 'analyze'])
         self.assertTrue(all(s['expect'] > 0 and s['basis'] == 'rule of thumb' for s in cloud))
+        plain = steps.plan(config.load({'where': 'gcp', 'methods': ['pg_basebackup'], 'monitor': {'enabled': False}}))
+        self.assertEqual([s['id'] for s in plain], ['vms', 'install', 'build', 'copy', 'lane:pg_basebackup', 'delete'])
 
     def write_past(self, root, cfg, host, seconds):
         run = root / cfg.name

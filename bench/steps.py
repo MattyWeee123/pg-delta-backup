@@ -31,11 +31,12 @@ RULES = {
                'check': (2, 0), 'publish': (5, 0)},
     'gcp': {'vms': (40, 0), 'install': (35, 0), 'build': (2, 15), 'copy': (5, 20), 'lane:pg_basebackup': (12, 0),
             'lane:pgdelta': (20, 25), 'lane:pgdelta-inplace': (25, 15),
-            'delete': (30, 0), 'publish': (5, 0)},
+            'delete': (30, 0), 'publish': (5, 0), 'calibrate': (240, 0), 'analyze': (300, 0)},
 }
 # Settings that must match for an earlier run's step to predict this one (cloud runs; a laptop run matches
 # on the computer instead of machine and disk).
 MATCH = {'vms': ('machine',), 'install': ('machine',), 'delete': ('machine',), 'check': (), 'publish': (),
+         'calibrate': ('machine', 'disk_type'), 'analyze': (),
          'build': ('machine', 'disk_type'), 'copy': ('machine', 'disk_type'),
          'lane': ('machine', 'disk_type', 'link', 'change', 'chunk_size')}
 GROWS = {'build', 'copy', 'lane'}  # take longer with a bigger database
@@ -96,12 +97,16 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
     if cfg.where == 'gcp':
         add('vms', 'Create the two VMs')
         add('install', 'Install PostgreSQL and the code')
+        if cfg.monitor.get('enabled'):
+            add('calibrate', 'Install the profiling tools; measure disk, link and hashing ceilings')
     add('build', 'Build the database')
     add('copy', 'Take the old copy, then change 1% of rows')
     for lane in cfg.lanes():
         add('lane:' + lane['id'], lane['label'], kind='lane:' + lane['method'], lane=lane['id'])
     if cfg.where == 'gcp':
         add('delete', 'Delete the VMs')
+        if cfg.monitor.get('enabled'):
+            add('analyze', "Fetch Google's metrics, then analyze each copy's profile")
     if publish:
         add('publish', 'Commit the run and open a pull request')
     past = history(root)

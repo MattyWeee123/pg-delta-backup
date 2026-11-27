@@ -40,6 +40,8 @@ class RunConfig:
     region: str = 'us-central1'                 # gcp
     zones: list = field(default_factory=lambda: ['us-central1-a', 'us-central1-b'])  # gcp: source, destination
     ttl_minutes: int = 120                      # gcp: VMs are labelled to expire after this
+    cpu_platform: str = ''                      # gcp: pin the CPU generation, e.g. 'Intel Ice Lake' ('' for any)
+    monitor: dict = field(default_factory=dict)  # gcp: profiling options (bench/monitor/session.py OPTIONS)
     notes: str = ''
 
     def validate(self) -> 'RunConfig':
@@ -65,6 +67,10 @@ class RunConfig:
             raise ValueError(f'zones must be two zones of {self.region}')
         if not 10 <= self.disk_gb <= 2000:
             raise ValueError('disk_gb must be between 10 and 2000')
+        if self.cpu_platform and not re.match(r'^[A-Za-z][A-Za-z0-9 ]{2,40}$', self.cpu_platform):
+            raise ValueError("cpu_platform: a CPU platform name like 'Intel Ice Lake'")
+        from bench.monitor.session import options
+        self.monitor = options(self.monitor)
         if self.where == 'gcp' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:
             raise ValueError(f'disk_gb {self.disk_gb} is too small for scale {self.scale}: '
                              f'the source and two copies need about {3 * self.scale * 15e6 / 1e9:.0f} GB')

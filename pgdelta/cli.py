@@ -428,6 +428,9 @@ def build_parser():
     _rebuild_options(receive)
     _prefetch_options(receive)
     _tls_options(receive, 'the sender')
+    receive.add_argument('--events', metavar='FILE',
+                         help="write the receiver's progress as JSON lines here, about every 0.1 s, for profiling "
+                              "('-': stdout, not with --stdio)")
     # Set by `local`: S is on this host too, so O must also stay outside it.
     receive.add_argument('--local-source', type=Path, help=argparse.SUPPRESS)
     receive.set_defaults(func=cmd_receive)
@@ -503,7 +506,10 @@ def cmd_receive(args):
 def _receive(args):
     launched = getattr(args, 'launched', None)
     tls = _tls(args, server=True)
+    events = getattr(args, 'events', None)
     if args.stdio:
+        if events == '-':
+            raise InvalidInput('--events - would write to stdout, which --stdio uses for the protocol')
         channel = transport.stdio_channel()
         prefetched = prefetch.not_run(args.prefetch_basis, 'stdio: the sender is connected from the start')
         try:
@@ -511,7 +517,8 @@ def _receive(args):
                                          pg_controldata=_basis_controldata(args),
                                          reuse_any_basis=args.reuse_any_basis,
                                          local_source=args.local_source, prefetch=prefetched,
-                                         in_place=args.in_place, launched=launched, **_receiver_engine(args))
+                                         in_place=args.in_place, launched=launched, events=events,
+                                         **_receiver_engine(args))
         finally:
             channel.close()
     else:
@@ -539,7 +546,7 @@ def _receive(args):
         log(prefetch.describe(prefetched))
         try:
             stats = receiver.run_receiver(channel, setup=setup, prefetch=prefetched, launched=launched,
-                                          listening=listening, **_receiver_engine(args))
+                                          listening=listening, events=events, **_receiver_engine(args))
             if channel.tls is not None:
                 stats['tls'] = channel.tls
             return stats

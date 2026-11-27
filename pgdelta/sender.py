@@ -549,6 +549,11 @@ class _Sender:
         self.events_path = None       # --events: progress for python -m viz, from a thread of its own
         self.events = self._events_stop = self._events_thread = None
         self.protocol_started = self.protocol_seconds = None
+        # For profiling: the phase the sender is in, each phase's wall-clock start, the time pg_backup_start took
+        # (live), and the read-ahead of the file being sent, sampled with each progress event.
+        self.phase, self.phases = 'setup', [['setup', round(time.time(), 4)]]
+        self.live_start_seconds = None
+        self.ahead_now = None
 
     def run(self):
         try:
@@ -651,7 +656,10 @@ class _Sender:
             if self.identity is None:
                 self.identity = self.selection.identity
         elif self.source_kind == 'live':
+            self._mark('backup_start')
+            started = time.perf_counter()
             self._begin_live()
+            self.live_start_seconds = round(time.perf_counter() - started, 4)
         self.block = self._resolve_block()
         protocol.check_parameters(self.block, self.node_blocks, InvalidInput)
         if self.high_churn is not None and not 0 <= self.high_churn <= 1:
@@ -736,14 +744,17 @@ class _Sender:
         self.mode = 'reuse' if self.reuse else 'full'
         self.max_run = max(1, RUN_BYTES // self.block)
         self.max_request = protocol.max_nodes_per_request(self.node_blocks)
+        self._mark('files')
         self._send_files(inventory.files, 0)
         if self.live is not None:
             # Every listed file has been sent: end backup mode, then send the WAL it needs and its backup_label.
+            self._mark('backup_stop')
             self._end_live(len(inventory.files))
         elif self.selection is not None:
             # A server started on the data directory meanwhile: fail before the receiver publishes.
             datadir.check_unchanged(self.source, self.pg_controldata, self.selection)
         self._send_json(protocol.COMPLETE, {'files': self.file_count, 'directories': self.directory_count})
+        self._mark('receiver_finish')
         try:
             final = self.inbox.wait(lambda: self.inbox.complete, 'COMPLETE', 'complete')
         except ChannelClosed as exc:
@@ -928,12 +939,14 @@ class _Sender:
                     for first, count in matching.runs(pages, self.max_run)]
             ahead = _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead,
                                READ_AHEAD_BYTES, self.block)
+        self.ahead_now = ahead
         try:
             if self.reader is not None:
                 sent_bytes = self._send_live_pages(job, pages, old, ahead) if pages else 0
             else:
                 sent_bytes = self._send_pages(job, pages, old, ahead) if pages else 0
         finally:
+            self.ahead_now = None
             if ahead is not None:
                 ahead.close()
                 self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
@@ -1114,7 +1127,8 @@ class _Sender:
             return
         self.events = EventLog(self.events_path, method='pgdelta')
         self.events.emit('start', total_bytes=sum(entry.size for entry in inventory.files),
-                         files=len(inventory.files), chunk_size=self.block)
+                         files=len(inventory.files), chunk_size=self.block, wall=round(time.time(), 4),
+                         live_start_s=self.live_start_seconds)
         self._events_stop = threading.Event()
 
         def sample():
@@ -1127,7 +1141,38 @@ class _Sender:
     def _progress(self):
         return {'bytes_read': self.bytes_done, 'bytes_sent': self.channel.sent.total,
                 'chunks_same': self.pages['reused'], 'chunks_changed': self.pages['sent'], 'chunks_new': 0,
-                'files_done': self.files['total']}
+                'files_done': self.files['total'], 'phase': self.phase, 'pipe': self._pipeline()}
+
+    def _mark(self, phase):
+        """Enter `phase`, recording its wall-clock start (the bench lines it up with the other machines' samples)."""
+        self.phase = phase
+        self.phases.append([phase, round(time.time(), 4)])
+
+    def _pipeline(self):
+        """For profiling: how full each queue between the sender's stages is, and the waits so far. Read from the
+        events thread without locks; each value is one read of an int or a deque's length, so a sample can be a
+        moment stale but never torn. A full queue in front of a stage means that stage is the bottleneck; an empty
+        one, that it is starved."""
+        timers = self.waits
+        pipe = {'leaf_requests': self.leaf_requests,
+                'waits': {kind: [counts.count, round(counts.seconds, 4)] for kind, counts in timers.kinds.items()},
+                'page_send_s': round(timers.page_send_seconds, 4), 'other_send_s': round(timers.other_send_seconds, 4),
+                'read_ahead_wait_s': round(self.hash_ahead_counts['read_ahead_wait_seconds'], 4),
+                'zstd_tasks': len(self.compressing), 'zstd_queued_bytes': self.queued_bytes}
+        planner, ahead = self.planner, self.ahead_now
+        if planner is not None:
+            pipe.update(plan_jobs=len(planner.jobs), plan_requests=len(planner.requests),
+                        plan_ahead_bytes=planner.ahead, plan_room_wait_s=round(planner.room_wait_seconds, 4),
+                        plan_wait_s=round(planner.plan_wait_seconds, 4))
+        if ahead is not None:
+            pipe.update(read_inflight_bytes=ahead.inflight, read_pending=len(ahead.pending),
+                        read_ahead_wait_s=round(pipe['read_ahead_wait_s'] + ahead.wait_seconds, 4))
+        if timers.queue.available:
+            try:
+                pipe['sock_unacked'], pipe['sock_unsent'] = timers.queue.read()
+            except OSError:
+                pass
+        return pipe
 
     def _events_finish(self, ok):
         if self.events is None:
@@ -1135,7 +1180,7 @@ class _Sender:
         self._events_stop.set()
         self._events_thread.join()
         self.events.emit('done', ok=ok, elapsed=round(time.perf_counter() - self.events.started, 4),
-                         **self._progress())
+                         phases=self.phases, **self._progress())
         self.events.close()
         self.events = None
 

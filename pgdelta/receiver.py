@@ -80,6 +80,7 @@ import time
 
 from pgdelta import __version__, flush, inplace, placement, protocol, subpage
 from pgdelta import compress as compression
+from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
                             ProtocolError, TransferError, VerificationError)
 from pgdelta.flush import DEFAULT_FSYNC, FSYNC_CHOICES, WRITEBACK_BYTES
@@ -1772,7 +1773,8 @@ def _rounded(seconds):
 def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None, pg_controldata=None,
                  reuse_any_basis=False, local_source=None, jobs=DEFAULT_JOBS, hash_backend=DEFAULT_BACKEND,
                  rebuild=DEFAULT_REBUILD, verify=DEFAULT_VERIFY, prefetch=None, in_place=False,
-                 fsync=DEFAULT_FSYNC, launched=None, listening=None, verify_scope=DEFAULT_VERIFY_SCOPE):
+                 fsync=DEFAULT_FSYNC, launched=None, listening=None, verify_scope=DEFAULT_VERIFY_SCOPE,
+                 events=None):
     """Run one session as the receiver and return its statistics dict.
 
     Pass a ReceiverSetup from prepare_receiver(), or basis and output to run
@@ -1794,6 +1796,7 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
     receive command started and when its listener started listening; the
     protocol timers publish_s and hello_wait_s count from them, or, when
     they are None, from the session's start after the local checks (EXP-13).
+    `events`: a path ('-': stdout) for the receiver's progress every 0.1 s (_ReceiverProgress), or None.
     """
     if setup is None:
         try:
@@ -1806,5 +1809,52 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
             except PgDeltaError:
                 pass
             raise
-    return _Receiver(channel, setup, jobs, hash_backend, rebuild, verify, prefetch, fsync, launched,
-                     listening, verify_scope).run()
+    session = _Receiver(channel, setup, jobs, hash_backend, rebuild, verify, prefetch, fsync, launched,
+                        listening, verify_scope)
+    progress = _ReceiverProgress(session, events)
+    ok = False
+    try:
+        stats = session.run()
+        ok = True
+        return stats
+    finally:
+        progress.finish(ok)
+
+
+class _ReceiverProgress:
+    """--events on `receive`, for profiling: the receiver's counters and its flush queue every 0.1 s, as JSON
+    lines in pgdelta.events' format, from a thread of its own. Each value is one read of an int or a queue's
+    size, so a sample can be a moment stale but never torn. Nothing is written without a path."""
+
+    def __init__(self, session, path):
+        self.session, self.log = session, EventLog(path, method='pgdelta-receive') if path else None
+        if self.log is None:
+            return
+        self.log.emit('start', wall=round(time.time(), 4))
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, name='pgdelta-events', daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop.wait(self.log.interval):
+            self.log.emit('progress', **self.sample())
+
+    def sample(self):
+        session, counts = self.session, self.session.counts
+        out = {'bytes_received': session.channel.received.total, 'pages_received': counts.pages_received,
+               'page_bytes_received': counts.page_bytes_received, 'pages_copied': counts.pages_copied,
+               'bytes_copied': counts.bytes_copied, 'recv_wait_s': round(session.recv_wait_seconds, 4),
+               'fsync_s': round(session.fsync_seconds, 4), 'decompress_tasks': len(session.decompressing)}
+        syncer = session.syncer
+        if syncer is not None:
+            out.update(fsync_queue=syncer.queue.qsize(), fsync_busy_s=round(syncer.busy_seconds, 4),
+                       fsync_files=syncer.files)
+        return out
+
+    def finish(self, ok):
+        if self.log is None:
+            return
+        self.stop.set()
+        self.thread.join()
+        self.log.emit('done', ok=ok, wall=round(time.time(), 4), **self.sample())
+        self.log.close()
