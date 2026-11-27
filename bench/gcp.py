@@ -41,7 +41,7 @@ BASE_LABELS = 'purpose=pg-delta-benchmark,owner=pg-delta-backup'
 FAMILY_QUOTA = {'n2d': 'N2D_CPUS', 'n2': 'N2_CPUS', 'e2': 'E2_CPUS', 'c2d': 'C2D_CPUS', 'c2': 'C2_CPUS',
                 'c3': 'C3_CPUS', 'n1': 'CPUS'}
 CODE = ('pgdelta', 'experiments/network/util_series.py', 'infra/gcp/throttle.sh', 'bench/__init__.py',
-        'bench/monitor')
+        'bench/monitor', 'benchmarks/workloads/hammerdb')  # the last for the HammerDB driver VM
 
 
 def gcloud(*args, check=True, timeout=None) -> subprocess.CompletedProcess:

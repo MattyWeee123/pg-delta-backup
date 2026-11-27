@@ -314,6 +314,17 @@ class HammerRun(unittest.TestCase):
                       ran[0])
         self.assertIn('sudo docker cp /repo/hdb/run_timed.tcl x:/tmp/run_timed.tcl', ran[0])
 
+    def test_the_code_tarball_carries_what_every_vm_runs(self):
+        import tarfile
+        from bench import gcp
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'code.tgz')
+            gcp._code_tarball(path)
+            names = set(tarfile.open(path).getnames())
+        for needed in ('benchmarks/workloads/hammerdb/build_schema.tcl', 'benchmarks/workloads/hammerdb/run_timed.tcl',
+                       'bench/monitor/sampler.py', 'bench/monitor/pagediff.py', 'pgdelta/sender.py'):
+            self.assertIn(needed, names)
+
     def test_slowdown(self):
         rows = [{'k': 'q', 't': t, 'db': {'tpcc': [c, 0]}} for t, c in ((0, 0), (10, 1000), (20, 1500), (30, 2500))]
         load = analyze.workload(rows, [0, 30], 10, 20)
