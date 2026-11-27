@@ -172,6 +172,9 @@ mkdir -p ~/pgd && tar -xzf ~/code.tgz -C ~/pgd
 
 
 def run_gcp(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None) -> dict:
+    if cfg.workload == 'hammerdb':
+        from bench.hammer import run
+        return run(cfg, run_dir, log=log, keep=keep, steps=steps)
     step = steps.step if steps else no_steps
     tag = (re.sub(r'[^a-z0-9]', '', cfg.name.lower())[-10:] or 'run') + secrets.token_hex(2)
     expires = int(time.time() + cfg.ttl_minutes * 60)
@@ -341,7 +344,9 @@ def _monitor_session(mon: Monitor, cfg: RunConfig, src: VM, dst: VM, run_dir: Pa
     finally:
         dst.ssh('pkill -x iperf3', check=False)
     # The language check: pgdelta's whole pipeline between two identical copies in memory, on this CPU.
-    src.ssh(mon.pipeline_check(PGBIN), timeout=900)
+    out = subprocess.run(src.ssh_argv(mon.pipeline_check(PGBIN)), capture_output=True, text=True, timeout=900)
+    if out.returncode:  # a cross-check of the language, not a reason to stop the run
+        (run_dir / 'pipeline-check.err').write_text(out.stdout[-2000:] + out.stderr[-2000:])
     parts = {}
     for vm, role in ((src, 'source'), (dst, 'dest')):
         local = run_dir / f'calibration-{role}.json'
@@ -407,11 +412,11 @@ def _times(stderr_text: str) -> dict:
     return {'t0': float(found['T0']), 't1': float(found['T1'])} if 'T0' in found and 'T1' in found else {}
 
 
-def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str):
+def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str, pgbin: str = PGBIN):
     events = EventLog(path, method=lane_id)
     events.emit('start')
     command = (f'rm -rf /data/full; echo T0 $(date +%s.%N); '
-               f'{PGBIN}/pg_basebackup -h {src.ip} -U postgres -D /data/full -X stream -c fast -P; rc=$?; '
+               f'{pgbin}/pg_basebackup -h {src.ip} -U postgres -D /data/full -X stream -c fast -P; rc=$?; '
                f'echo T1 $(date +%s.%N); exit $rc')
     proc = dst.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out_text = io.StringIO()

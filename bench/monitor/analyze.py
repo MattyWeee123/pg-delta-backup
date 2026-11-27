@@ -236,6 +236,23 @@ def pg_series(records, t0, t1):
                              'walsender_waits': dict(sender_waits.most_common(8)), 'walsender_ssl': ssl}
 
 
+def workload(records, window, t0, t1):
+    """The workload's commits per second before, during and after the copy (pg-source.jsonl), and the slowdown:
+    1 - during / before. Each rate is the change in commits over a segment's first and last poll."""
+    w0, w1 = window
+    rows = [(r['t'], sum(v[0] for v in r.get('db', {}).values())) for r in records if r.get('k') == 'q' and r.get('db')]
+
+    def rate(a, b):
+        seg = [x for x in rows if a <= x[0] <= b]
+        if len(seg) < 2 or seg[-1][0] <= seg[0][0]:
+            return None
+        return round((seg[-1][1] - seg[0][1]) / (seg[-1][0] - seg[0][0]), 1)
+
+    before, during, after = rate(w0, t0), rate(t0, t1), rate(t1, w1)
+    return {'before_commits_s': before, 'during_commits_s': during, 'after_commits_s': after,
+            'slowdown': round(1 - during / before, 4) if before and during is not None else None}
+
+
 def event_series(events, t0, t1, wall0):
     """pgdelta's progress, on the VM clock: its 't' counts from its own start, whose wall time it records."""
     n = len(_bins(t0, t1))
@@ -395,7 +412,10 @@ def lane_report(lane_dir, session):
                 for stack, us in stacks.items():
                     by[stack.split(';', 1)[0]] += us
                 profiles[path.stem]['seconds_by_process'] = {k: round(v / 1e6, 2) for k, v in by.most_common()}
+    pg_rows = load_jsonl(lane_dir / 'pg-source.jsonl')
+    load = workload(pg_rows, meta['window'], t0, t1) if meta.get('window') else None
     return {'lane': meta.get('arm') or lane_dir.name, 'method': meta.get('method'), 'elapsed_s': round(elapsed, 2),
+            'workload': load, 'check': meta.get('check'), 'timing': meta.get('timing'),
             'phases': phases(meta, pg_x, events, recv), 'best_possible': best,
             'efficiency': round(best['seconds'] / elapsed, 3) if best['seconds'] else None,
             'bottleneck_share': shares, 'source': src_x, 'dest': dst_x, 'postgres': pg_x,
@@ -455,6 +475,9 @@ def render(run_dir, lanes, session):
         s = lane['series']
         parts.append(f"<h2>{html.escape(lane['lane'])}: {lane['elapsed_s']} s</h2>")
         best = lane['best_possible']
+        if lane.get('workload'):
+            parts.append(f"<p>Workload: {html.escape(json.dumps(lane['workload']))}; check: "
+                         f"{html.escape(json.dumps((lane.get('check') or {}).get('ok')))}</p>")
         parts.append(f"<p>Best possible {best['seconds']} s ({html.escape(str(best['limited_by']))}); "
                      f"efficiency {lane['efficiency']}. Bottleneck share: "
                      f"{html.escape(json.dumps(lane['bottleneck_share']))}</p>")

@@ -144,11 +144,17 @@ sudo tar -C {MON} -czf {MON}/{lane}-{role}.tgz {lane} && sudo chown "$(id -un)" 
 
     def pipeline_check(self, pgbin, scale=100):
         """The language check: pgdelta's whole pipeline between two identical copies in memory (/dev/shm)."""
+        # Two copies at about 25 MB per pgbench scale unit, in at most 40% of free memory and of /dev/shm (a
+        # small machine gets a smaller database; below scale 5 the check is skipped).
         return f"""set -e
+SHM=$(df -m --output=avail /dev/shm | tail -1); MEM=$(awk '/MemAvailable/ {{print int($2 / 1024)}}' /proc/meminfo)
+ROOM=$(( SHM < MEM * 4 / 10 ? SHM : MEM * 4 / 10 )); SCALE=$(( ROOM / 50 ))
+[ $SCALE -gt {scale} ] && SCALE={scale}
+[ $SCALE -lt 5 ] && {{ echo "pipeline check skipped: $ROOM MB of room"; exit 0; }}
 P=/dev/shm/pgd-pipeline; rm -rf $P; mkdir -p $P
 {pgbin}/initdb -D $P/S -U postgres -A trust > /dev/null
 {pgbin}/pg_ctl -D $P/S -l $P/log -w start -o "-p 5499 -c listen_addresses= -c unix_socket_directories=$P" > /dev/null
-{pgbin}/pgbench -i -s {scale} -h $P -p 5499 -U postgres postgres > /dev/null 2>&1
+{pgbin}/pgbench -i -s $SCALE -h $P -p 5499 -U postgres postgres > /dev/null 2>&1
 {pgbin}/pg_ctl -D $P/S -m fast -w stop > /dev/null
 cp -a $P/S $P/B
 mkdir -p {MON} && python3 {CODE}/calibrate.py --out {MON}/calibration.json pipeline --source $P/S --basis $P/B --pg-controldata {pgbin}/pg_controldata

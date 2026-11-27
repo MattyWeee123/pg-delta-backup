@@ -1,6 +1,7 @@
 """A laptop test of the profiling, through the cloud runner's own code: two containers stand in for the VMs.
 
     python -m bench.monitor.selftest.run [--warehouses 4] [--keep]
+    python -m bench.monitor.selftest.run --hammer [--case failover|upgrade]   (the HammerDB run, bench/hammer.py)
 
 Builds the image (bench/monitor/selftest/Dockerfile), starts a source and a destination container on one Docker
 network, each with its own /data volume, and drives them with bench/gcp.py's functions through a `docker exec`
@@ -85,6 +86,8 @@ def main(argv=None):
     ap.add_argument('--warehouses', type=int, default=4)
     ap.add_argument('--keep', action='store_true', help='leave the containers running')
     ap.add_argument('--out', type=Path, default=None)
+    ap.add_argument('--hammer', action='store_true', help="test bench/hammer.py's session instead")
+    ap.add_argument('--case', default='failover', choices=('failover', 'upgrade'))
     a = ap.parse_args(argv)
     log = lambda m: print(time.strftime('%H:%M:%S'), m, flush=True)
     run_dir = a.out or Path(tempfile.mkdtemp(prefix='pgdmon-'))
@@ -96,7 +99,8 @@ def main(argv=None):
     for name in names:
         docker('rm', '-f', name, check=False)
         docker('volume', 'rm', '-f', f'{name}-data', check=False)
-        docker('run', '-d', '--init', '--name', name, '--network', NET, '--privileged', '-v', f'{name}-data:/data',
+        docker('run', '-d', '--init', '--shm-size=4g', '--name', name, '--network', NET, '--privileged',
+               '-v', f'{name}-data:/data',
                IMAGE, 'sleep', 'infinity')  # --init: an init that reaps exited processes, as systemd does on a VM
     src, dst = DockerVM(names[0]), DockerVM(names[1])
     PG = gcp.PGBIN
@@ -108,6 +112,8 @@ def main(argv=None):
             vm.ssh('sudo chown bench /data && mkdir -p ~/pgd && tar -xzf /tmp/code.tgz -C ~/pgd && '
                    '(mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs nodev /sys/kernel/tracing)')
         tarball.unlink()
+        if a.hammer:
+            return hammer_session(a, src, dst, run_dir, log)
         cfg = config.load({'where': 'gcp', 'machine': 'n2-standard-4', 'disk_gb': 50, 'scale': 1,
                            'monitor': {'cloud_metrics': False, 'pagediff': True, 'verify_backup': True}})
         mon = Monitor(cfg.monitor, psql=f'{PG}/psql')
@@ -189,6 +195,34 @@ printf 'host all all 0.0.0.0/0 trust\\nhost replication all 0.0.0.0/0 trust\\n' 
             docker('rm', '-f', 'pgdmon-load', *names, check=False)
             for name in names:
                 docker('volume', 'rm', '-f', f'{name}-data', check=False)
+
+
+def hammer_session(a, src, dst, run_dir, log):
+    """bench/hammer.py's session, as the cloud runs it, at a laptop size: HammerDB runs here in Docker."""
+    from bench import hammer
+    cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'machine': 'n2-standard-4', 'disk_gb': 10,
+                       'methods': ['pg_basebackup', 'pgdelta', 'pgdelta-inplace'],
+                       'monitor': {'cloud_metrics': False, 'pagediff': True},
+                       'hammerdb': {'case': a.case, 'warehouses': a.warehouses, 'build_vus': 4, 'vus': 4,
+                                    'gap_minutes': 1.0, 'before_minutes': 0.5, 'after_minutes': 0.5,
+                                    'checks': ['consistency', 'amcheck'], 'pgdelta_jobs': 2,
+                                    'pg': {'shared_buffers': '256MB', 'effective_cache_size': '1GB',
+                                           'max_wal_size': '1GB', 'max_connections': 100}}})
+    local = lambda command: subprocess.run(['bash', '-c', command], capture_output=True, text=True, check=True).stdout
+    driver = hammer.Driver(local, str(REPO / 'benchmarks' / 'workloads' / 'hammerdb'), network=NET, sudo=False)
+    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
+    started = time.time()
+    facts = hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp)
+    log(f'session took {time.time() - started:.0f} s; analysis …')
+    gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
+    write = {k: facts[k] for k in ('case', 'build_s', 'database_bytes', 'old_copy_s', 'snapshot_s')}
+    print(json.dumps(write))
+    for lane in json.loads((run_dir / 'profile.json').read_text())['lanes']:
+        print(json.dumps({'lane': lane['lane'], 'elapsed_s': lane['elapsed_s'], 'check': lane['check'],
+                          'workload': lane['workload'], 'timing': lane['timing'],
+                          'phases': [(p['phase'], p['seconds']) for p in lane['phases']],
+                          'pagediff': (lane.get('pagediff') or {}).get('changed_share')}))
+    return 0
 
 
 if __name__ == '__main__':

@@ -42,6 +42,8 @@ class RunConfig:
     ttl_minutes: int = 120                      # gcp: VMs are labelled to expire after this
     cpu_platform: str = ''                      # gcp: pin the CPU generation, e.g. 'Intel Ice Lake' ('' for any)
     monitor: dict = field(default_factory=dict)  # gcp: profiling options (bench/monitor/session.py OPTIONS)
+    workload: str = 'pgbench'                   # 'pgbench' (1% of rows changed) or 'hammerdb' (bench/hammer.py)
+    hammerdb: dict = field(default_factory=dict)  # workload hammerdb: its options (bench/hammer.py DEFAULTS)
     notes: str = ''
 
     def validate(self) -> 'RunConfig':
@@ -63,21 +65,41 @@ class RunConfig:
             raise ValueError("link must be 'full' or a rate like '1gbit' or '500mbit'")
         if self.where == 'laptop' and self.link != 'full':
             raise ValueError('a laptop run has no network to cap: use link full')
-        if len(self.zones) != 2 or not all(z.startswith(self.region + '-') for z in self.zones):
-            raise ValueError(f'zones must be two zones of {self.region}')
+        if self.workload not in ('pgbench', 'hammerdb'):
+            raise ValueError("workload must be 'pgbench' or 'hammerdb'")
+        if self.workload == 'hammerdb':
+            from bench.hammer import options as hammer_options
+            self.hammerdb = hammer_options(self.hammerdb)
+            if self.where != 'gcp':
+                raise ValueError('the hammerdb workload runs on gcp (its laptop test: python -m bench.monitor.selftest.run)')
+        dr = self.workload == 'hammerdb' and self.hammerdb['case'] == 'dr'
+        if len(self.zones) != 2 or not all(re.match(r'^[a-z]+-[a-z]+\d+-[a-z]$', z) for z in self.zones):
+            raise ValueError('zones must be two zone names, the source then the destination, like us-central1-a')
+        regions = [z.rsplit('-', 1)[0] for z in self.zones]
+        self.region = regions[0]
+        if dr and regions[0] == regions[1]:
+            raise ValueError('the dr case puts the destination in another region: give zones in two regions')
+        if not dr and regions[0] != regions[1]:
+            raise ValueError(f'zones must be two zones of one region (only the hammerdb dr case crosses regions)')
         if not 10 <= self.disk_gb <= 2000:
             raise ValueError('disk_gb must be between 10 and 2000')
         if self.cpu_platform and not re.match(r'^[A-Za-z][A-Za-z0-9 ]{2,40}$', self.cpu_platform):
             raise ValueError("cpu_platform: a CPU platform name like 'Intel Ice Lake'")
         from bench.monitor.session import options
         self.monitor = options(self.monitor)
-        if self.where == 'gcp' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:
+        if self.workload == 'hammerdb' and self.disk_gb * 1e9 < 2.3 * self.database_bytes:
+            raise ValueError(f'disk_gb {self.disk_gb} is too small for {self.hammerdb["warehouses"]} warehouses: '
+                             f'S0 and S on the source (B and its fresh copy on the destination) need about '
+                             f'{2.3 * self.database_bytes / 1e9:.0f} GB')
+        if self.where == 'gcp' and self.workload == 'pgbench' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:
             raise ValueError(f'disk_gb {self.disk_gb} is too small for scale {self.scale}: '
                              f'the source and two copies need about {3 * self.scale * 15e6 / 1e9:.0f} GB')
         return self
 
     @property
     def database_bytes(self) -> int:
+        if self.workload == 'hammerdb':
+            return self.hammerdb['warehouses'] * 95_000_000  # Google's guide: 3,200 warehouses, about 300 GB
         return self.scale * 15_000_000
 
     def lanes(self) -> list[dict]:

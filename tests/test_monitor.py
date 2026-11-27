@@ -272,3 +272,49 @@ class PgdeltaProgress(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HammerRun(unittest.TestCase):
+    def test_options_and_config(self):
+        from bench import config, hammer
+        cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 1000, 'machine': 'n2-highmem-16'})
+        self.assertEqual((cfg.hammerdb['warehouses'], cfg.hammerdb['vus'], cfg.hammerdb['case']), (3200, 256, 'failover'))
+        for bad in ({'case': 'nope'}, {'vus': 0}, {'before_minutes': 20}, {'checks': ['x']}, {'pg': {'a;b': 1}}):
+            with self.assertRaises(ValueError):
+                hammer.options(bad)
+        with self.assertRaises(ValueError):  # 3,200 warehouses don't fit twice on 200 GB
+            config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 200})
+        with self.assertRaises(ValueError):
+            config.load({'where': 'laptop', 'workload': 'hammerdb'})
+
+    def test_check_passes_only_with_no_violations(self):
+        from bench import hammer
+        calls = []
+
+        class VM:
+            def ssh(self, command, check=True, timeout=None):
+                calls.append(command)
+                if 'json_build_object' in command:
+                    return '{"warehouse_ytd": 0, "next_order_id": 0, "new_order_span": %d, "order_lines": 0, ' \
+                           '"districts": 40}\n' % self.violations
+                return 'AMCHECK_OK\n' if 'pg_amcheck' in command else ''
+
+        vm = VM()
+        vm.violations = 0
+        self.assertTrue(hammer.check_copy(vm, '/data/Bw', ['consistency', 'amcheck'], '/pg')['ok'])
+        vm.violations = 2
+        self.assertFalse(hammer.check_copy(vm, '/data/Bw', ['consistency'], '/pg')['ok'])
+        self.assertTrue(any('pg_ctl -D /data/Bw -m fast' in c for c in calls))  # always stopped again
+
+    def test_driver_copies_its_script_in(self):
+        from bench import hammer
+        ran = []
+        hammer.Driver(ran.append, '/repo/hdb', network='host').start('x', 'run_timed.tcl', {'TPCC_VU': 4}, 'img')
+        self.assertIn('sudo docker create --name x --network host -e TPCC_VU=4 img ./hammerdbcli auto /tmp/run_timed.tcl',
+                      ran[0])
+        self.assertIn('sudo docker cp /repo/hdb/run_timed.tcl x:/tmp/run_timed.tcl', ran[0])
+
+    def test_slowdown(self):
+        rows = [{'k': 'q', 't': t, 'db': {'tpcc': [c, 0]}} for t, c in ((0, 0), (10, 1000), (20, 1500), (30, 2500))]
+        load = analyze.workload(rows, [0, 30], 10, 20)
+        self.assertEqual((load['before_commits_s'], load['during_commits_s'], load['slowdown']), (100.0, 50.0, 0.5))

@@ -1,0 +1,427 @@
+"""Cloud runs with a real workload: HammerDB TPROC-C on a third VM while each copy runs.
+
+The design (agreed November 27, 2026; bench/monitor for the profiling):
+  - Three VMs: the source and the destination (database machines, n2-highmem-16 in the agreed setup) and a
+    HammerDB driver in the source's zone. Cases (AlloyDB Omni's pg_basebackup paths):
+      failover  the destination is in another zone of the same region (the standby rebuilt after a failover)
+      dr        the destination is in another region (the disaster-recovery copy re-seeded)
+      upgrade   the source is upgraded to PostgreSQL 18 after the old copy is taken; the old copy stays 17
+  - The source is a HammerDB TPROC-C database (3,200 warehouses, about 300 GB, in the agreed setup), vacuumed
+    and frozen after the build, so later page changes come from the workload, not from first reads of a fresh
+    load. The destination's old copy B is taken with pg_basebackup; the source's state then is kept (S0).
+  - Each copy (lane) starts from the same place: the source reset to S0 and, for pgdelta in place, a fresh copy
+    of B (both full copies, no reflinks). Caches are dropped, the server starts, and HammerDB runs for the gap
+    (the old copy falling behind), then `before` minutes more, then the copy runs with HammerDB still running,
+    then `after` minutes. The slowdown compares commits per second during the copy with the `before` window.
+  - Methods: pg_basebackup (-X stream, fast checkpoint) and pgdelta reading the running server (live mode,
+    fast checkpoint), in place and optionally as a new copy.
+  - Correctness: each copy is started (recovering from its WAL) and must pass TPC-C's consistency conditions
+    (warehouse and district year-to-date totals; next order ids against the orders and new-order tables; order
+    line counts), and optionally pg_amcheck.
+
+`hammerdb` options (RunConfig.hammerdb): see DEFAULTS.
+"""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from bench import cost, engine
+from bench.config import RunConfig
+from bench.monitor.session import Monitor, write_json
+from bench.steps import no_steps
+
+PG17 = '/usr/lib/postgresql/17/bin'
+PG18 = '/usr/lib/postgresql/18/bin'
+CASES = ('failover', 'dr', 'upgrade')
+DEFAULTS = {
+    'case': 'failover',
+    'warehouses': 3200, 'build_vus': 64, 'vus': 256,
+    'gap_minutes': 10.0, 'before_minutes': 5.0, 'after_minutes': 5.0,
+    'driver_machine': 'n2-standard-16',
+    'image': 'tpcorg/hammerdb:latest',
+    'checks': ['consistency'],                      # and/or 'amcheck'
+    'pg': {'max_connections': 400, 'shared_buffers': '32GB', 'effective_cache_size': '96GB',
+           'max_wal_size': '64GB', 'checkpoint_timeout': '15min'},
+    'pgdelta_jobs': 8,
+}
+PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
+CONSISTENCY = """SELECT json_build_object(
+ 'warehouse_ytd', (SELECT count(*) FROM warehouse w WHERE w.w_ytd <> (SELECT sum(d.d_ytd) FROM district d
+     WHERE d.d_w_id = w.w_id)),
+ 'next_order_id', (SELECT count(*) FROM district d WHERE d.d_next_o_id - 1 <> (SELECT max(o.o_id) FROM orders o
+     WHERE o.o_w_id = d.d_w_id AND o.o_d_id = d.d_id)),
+ 'new_order_span', (SELECT count(*) FROM (SELECT max(no_o_id) - min(no_o_id) + 1 AS span, count(*) AS n
+     FROM new_order GROUP BY no_w_id, no_d_id) x WHERE span <> n),
+ 'order_lines', (SELECT count(*) FROM (SELECT o_w_id, o_d_id, sum(o_ol_cnt) AS s FROM orders GROUP BY 1, 2) a
+     JOIN (SELECT ol_w_id, ol_d_id, count(*) AS n FROM order_line GROUP BY 1, 2) b
+     ON a.o_w_id = b.ol_w_id AND a.o_d_id = b.ol_d_id WHERE a.s <> b.n),
+ 'districts', (SELECT count(*) FROM district))"""
+
+
+def options(given: dict | None) -> dict:
+    given = dict(given or {})
+    unknown = set(given) - set(DEFAULTS)
+    if unknown:
+        raise ValueError(f'hammerdb: unknown options {", ".join(sorted(unknown))}; known: {", ".join(DEFAULTS)}')
+    out = {**DEFAULTS, **given, 'pg': {**DEFAULTS['pg'], **given.get('pg', {})}}
+    if out['case'] not in CASES:
+        raise ValueError(f'hammerdb: case must be one of {CASES}')
+    for key in ('warehouses', 'build_vus', 'vus', 'pgdelta_jobs'):
+        if not isinstance(out[key], int) or out[key] < 1:
+            raise ValueError(f'hammerdb: {key} must be a positive whole number')
+    for key in ('gap_minutes', 'before_minutes', 'after_minutes'):
+        if not isinstance(out[key], (int, float)) or out[key] < 0:
+            raise ValueError(f'hammerdb: {key} must be zero or more minutes')
+    if out['before_minutes'] > out['gap_minutes']:
+        raise ValueError('hammerdb: the before window is part of the gap, so it cannot be longer')
+    if any(c not in ('consistency', 'amcheck') for c in out['checks']):
+        raise ValueError("hammerdb: checks are 'consistency' and 'amcheck'")
+    if any(not re.match(r'^[a-z_]+$', k) or not re.match(r'^[A-Za-z0-9.]+$', str(v)) for k, v in out['pg'].items()):
+        raise ValueError('hammerdb: pg settings are name = value, letters, digits and dots')
+    return out
+
+
+# ---- the HammerDB driver ---------------------------------------------------------------------------------------
+
+class Driver:
+    """HammerDB in its official container on the driver VM (cloud) or this computer (the laptop test). Each
+    script from benchmarks/workloads/hammerdb is copied into its container, so nothing is bind-mounted."""
+
+    def __init__(self, run, script_dir, network='host', sudo=True):
+        self.run, self.script_dir, self.network = run, script_dir, network
+        self.docker = 'sudo docker' if sudo else 'docker'
+
+    def start(self, name, script, env, image):
+        envs = ' '.join(f'-e {k}={v}' for k, v in env.items())
+        self.run(f'{self.docker} rm -f {name} > /dev/null 2>&1; '
+                 f'{self.docker} create --name {name} --network {self.network} {envs} {image} '
+                 f'./hammerdbcli auto /tmp/{script} > /dev/null && '
+                 f'{self.docker} cp {self.script_dir}/{script} {name}:/tmp/{script} && {self.docker} start {name} > /dev/null')
+
+    def wait(self, name, timeout):
+        """Until the container exits; its log and whether it said COMPLETED."""
+        out = self.run(f'timeout {int(timeout)} {self.docker} wait {name}; {self.docker} logs -t {name} 2>&1')
+        return out
+
+    def logs(self, name):
+        return self.run(f'{self.docker} logs -t {name} 2>&1')
+
+    def stop(self, name):
+        self.run(f'{self.docker} rm -f {name} > /dev/null 2>&1 || true')
+
+
+# ---- one session (VMs given) ------------------------------------------------------------------------------------
+
+def _psql(pgbin, port=5432, db='postgres'):
+    return f'{pgbin}/psql -h /tmp -p {port} -U postgres -qAt {db}'
+
+
+def _start(vm, pgbin, datadir, port=5432, extra=''):
+    vm.ssh(f"{pgbin}/pg_ctl -D {datadir} -l {datadir}.log -w -t 3600 start "
+           f"-o '-p {port} -c unix_socket_directories=/tmp {extra}' > /dev/null")
+
+
+def _stop(vm, pgbin, datadir, check=True):
+    vm.ssh(f'{pgbin}/pg_ctl -D {datadir} -m fast -w -t 600 stop > /dev/null', check=check)
+
+
+def session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, steps=None,
+            mon: Monitor | None = None, gcp=None) -> dict:
+    """Everything after the VMs exist and PostgreSQL is installed: calibration, the HammerDB database, the old
+    copy, then each lane. `gcp` is bench.gcp (its lane and profiling helpers)."""
+    from bench import gcp as gcp_module
+    gcp = gcp or gcp_module
+    step = steps.step if steps else no_steps
+    h = cfg.hammerdb
+    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    upgrade = h['case'] == 'upgrade'
+    src_bin = PG18 if upgrade else PG17
+    facts = {'case': h['case'], 'hammerdb': {k: v for k, v in h.items() if k != 'pg'}, 'pg': h['pg'], 'lanes': {}}
+    lane_ends = []
+    if mon.on:
+        log('profiling: tools and ceilings …')
+        with step('calibrate'):
+            gcp._monitor_session(mon, cfg, src, dst, run_dir)
+    settings = '\n'.join(f'{k} = {v}' for k, v in h['pg'].items())
+    log(f"building the HammerDB database ({h['warehouses']} warehouses, {h['build_vus']} users) …")
+    with step('build'):
+        started = time.time()
+        src.ssh(f"""set -e
+{PG17}/initdb -D /data/S -U postgres --data-checksums -A trust -E UTF8 --locale=C.UTF-8 > /dev/null
+printf "listen_addresses = '*'\\n{settings}\\n" >> /data/S/postgresql.conf
+printf 'host all all 0.0.0.0/0 trust\\nhost replication all 0.0.0.0/0 trust\\n' >> /data/S/pg_hba.conf""")
+        _start(src, PG17, '/data/S')
+        src.ssh(f"{_psql(PG17)} -c \"ALTER USER postgres PASSWORD '{PASSWORD}'\"")
+        env = {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': PASSWORD, 'TPCC_WAREHOUSES': h['warehouses'],
+               'TPCC_BUILD_VU': h['build_vus']}
+        driver.start('pgd-build', 'build_schema.tcl', env, h['image'])
+        out = driver.wait('pgd-build', timeout=24 * 3600)
+        (run_dir / 'hammerdb-build.log').write_text(out)
+        driver.stop('pgd-build')
+        if 'SCHEMA BUILD COMPLETED' not in out:
+            raise RuntimeError(f'the HammerDB build did not complete: {out[-600:]}')
+        facts['build_s'] = round(time.time() - started, 1)
+        src.ssh(f'{_psql(PG17, db="tpcc")} -c "VACUUM (FREEZE, ANALYZE)" && {_psql(PG17)} -c CHECKPOINT')
+        facts['database_bytes'] = int(src.ssh('du -sb /data/S | cut -f1').split()[0])
+        if mon.on:
+            src.ssh(mon.facts('source', PG17, gcp._commit(), conn='host=/tmp user=postgres dbname=postgres'))
+            src.scp_from('/data/mon/facts-source.json', run_dir / 'facts-source.json')
+    log(f"database {facts['database_bytes'] / 1e9:.1f} GB built in {facts['build_s'] / 60:.0f} min; taking the old copy …")
+    with step('copy'):
+        started = time.time()
+        dst.ssh(f'{PG17}/pg_basebackup -h {src.ip} -U postgres -D /data/B -X stream -c fast')
+        facts['old_copy_s'] = round(time.time() - started, 1)
+        _stop(src, PG17, '/data/S')
+        if upgrade:
+            log('upgrading the source to PostgreSQL 18 (the old copy stays 17) …')
+            src.ssh(f"""set -e
+{PG18}/initdb -D /data/S18 -U postgres --data-checksums -A trust -E UTF8 --locale=C.UTF-8 > /dev/null
+cp /data/S/postgresql.conf /data/S/pg_hba.conf /data/S18/
+cd /data && {PG18}/pg_upgrade -b {PG17} -B {PG18} -d /data/S -D /data/S18 -U postgres --copy > /data/upgrade.log
+rm -rf /data/S && mv /data/S18 /data/S""")
+        src.ssh('rm -rf /data/S0 && cp -a /data/S /data/S0')
+        facts['snapshot_s'] = round(time.time() - started - facts['old_copy_s'], 1)
+    for lane in cfg.lanes():
+        lane_id = lane['id']
+        with step('lane:' + lane_id):
+            log(f'lane {lane_id} …')
+            result = _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log)
+            facts['lanes'][lane_id] = result
+            lane_ends.append(result['t1'])
+    facts['lane_ends'] = lane_ends
+    return facts
+
+
+def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
+    lane_id, method = lane['id'], lane['method']
+    path = run_dir / f'events-{lane_id}.jsonl'
+    timing, marks = {}, {}
+
+    def timed(name, fn):
+        started = time.time()
+        fn()
+        timing[name] = round(time.time() - started, 1)
+
+    target = {'pg_basebackup': '/data/full', 'pgdelta': '/data/O', 'pgdelta-inplace': '/data/Bw'}[method]
+    # Reset: the source to S0, the destination's target cleared (a fresh copy of B for in place); in parallel.
+    reset_dst = f'rm -rf /data/full /data/O /data/Bw' + (' && cp -a /data/B /data/Bw' if method == 'pgdelta-inplace' else '')
+    timed('reset', lambda: list(ThreadPoolExecutor(2).map(lambda pair: pair[0].ssh(pair[1], timeout=24 * 3600), (
+        (src, 'rm -rf /data/S && cp -a /data/S0 /data/S'), (dst, reset_dst)))))
+    for vm in (src, dst):
+        vm.ssh('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null')
+    _start(src, src_bin, '/data/S')
+    gap, before, after = (60 * h[k] for k in ('gap_minutes', 'before_minutes', 'after_minutes'))
+    env = {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': PASSWORD, 'TPCC_VU': h['vus'],
+           'TPCC_RAMPUP': int(h['gap_minutes']), 'TPCC_DURATION': 600}
+    name = f'pgd-load-{lane_id}'
+    driver.start(name, 'run_timed.tcl', env, h['image'])
+    marks['load_start'] = time.time()
+    time.sleep(max(0.0, gap - before))
+    if mon.on:
+        for vm, role, peer in ((src, 'source', dst.ip), (dst, 'dest', src.ip)):
+            vm.ssh(mon.start(role, lane_id, peers=[peer]))
+        src.ssh(mon.start_pgpoll(lane_id))
+    marks['window_start'] = time.time()
+    time.sleep(max(0.0, marks['load_start'] + gap - time.time()))
+    if method == 'pg_basebackup':
+        times, result = gcp._lane_pg_basebackup(src, dst, path, lane_id, pgbin=src_bin)
+    else:
+        times, result = _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin)
+    time.sleep(after)
+    marks['window_end'] = time.time()
+    load_log = driver.logs(name)
+    driver.stop(name)
+    if mon.on:
+        gcp._monitor_lane_end(mon, cfg, src, dst, lane, times, path, run_dir, inplace_target=target)
+    lane_dir = run_dir / 'lanes' / lane_id
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    (lane_dir / 'hammerdb.log').write_text(load_log)
+    _stop(src, src_bin, '/data/S')
+    if mon.on and method == 'pgdelta-inplace' and mon.opts['pagediff']:  # before starting it changes pages
+        dst.ssh(f'python3 ~/pgd/bench/monitor/pagediff.py --old /data/B --new {target} --out /data/pagediff.json '
+                f'> /dev/null', timeout=24 * 3600)
+        dst.scp_from('/data/pagediff.json', lane_dir / 'pagediff.json')
+    started = time.time()
+    result['check'] = check_copy(dst, target, h['checks'], src_bin)
+    timing['check'] = round(time.time() - started, 1)
+    dst.ssh(f'rm -rf {target}')
+    meta_path = lane_dir / 'meta.json'
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {**times, 'method': method, 'arm': lane_id}
+    meta.update(window=[marks['window_start'], marks['window_end']], load_start=marks['load_start'], timing=timing,
+                check=result['check'])
+    write_json(meta_path, meta)
+    ok = result['check'].get('ok')
+    log(f"  copy {result['elapsed']:.1f} s; check {'passed' if ok else 'FAILED'}; reset {timing['reset']:.0f} s, "
+        f"check {timing['check']:.0f} s")
+    return {**result, **times, 'timing': timing}
+
+
+def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin):
+    """pgdelta reading the running server (live mode), timed on the source VM like every lane."""
+    from bench.lanes import copy_events
+    lane_id, method = lane['id'], lane['method']
+    inplace = method == 'pgdelta-inplace'
+    target = '/data/Bw' if inplace else '/data/O'
+    upgrade = h['case'] == 'upgrade'
+    basis_control = f'{PG17}/pg_controldata'
+    receive = [f'--basis {target if inplace else "/data/B"}', '' if inplace else f'--output {target}',
+               f'--listen 0.0.0.0:{engine.PORT}', f'--basis-pg-controldata {basis_control}', f'--jobs {h["pgdelta_jobs"]}',
+               '--fsync worker', '--prefetch-basis off'] + (['--in-place', '--verify-scope as-written'] if inplace else []) \
+        + (['--reuse-any-basis'] if upgrade else [])
+    receiver = dst.popen(f"cd ~/pgd && {mon.pyspy('dest', lane_id)}python3 -m pgdelta receive {' '.join(receive)} "
+                         f"{mon.receiver_events(lane_id)}", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    for _ in range(120):
+        if f':{engine.PORT} ' in dst.ssh(f"ss -ltn | grep ':{engine.PORT} ' || true"):
+            break
+        time.sleep(0.5)
+    else:
+        receiver.kill()
+        raise RuntimeError('the pgdelta receiver never started listening')
+    send = ['--source /data/S', '--source-kind live', "--pg-conn 'host=/tmp user=postgres dbname=postgres'",
+            f'--psql {src_bin}/psql', '--checkpoint fast', f'--pg-controldata {src_bin}/pg_controldata',
+            f'--connect {dst.ip}:{engine.PORT}', f'--jobs {h["pgdelta_jobs"]}', '--hash blake2b', '--hash-ahead 64G',
+            '--read-ahead 8', '--events -', '--stats-json /data/send.json']
+    command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {mon.pyspy('source', lane_id)}python3 -m pgdelta send "
+               f"{' '.join(send)}; rc=$?; echo T1 $(date +%s.%N) >&2; exit $rc")
+    sender = src.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = []
+    reader = threading.Thread(target=lambda: err.append(sender.stderr.read().decode(errors='replace')), daemon=True)
+    reader.start()
+    copy_events(sender.stdout, path, lane_id)
+    rc = sender.wait()
+    reader.join()
+    receiver_err = receiver.communicate(timeout=3600)[1].decode(errors='replace')
+    text = ''.join(err)
+    if rc or receiver.returncode:
+        raise RuntimeError(f'pgdelta failed: {text.strip()[-400:]} {receiver_err.strip()[-400:]}')
+    found = dict(re.findall(r'^(T[01]) ([\d.]+)$', text, re.M))
+    times = {'t0': float(found['T0']), 't1': float(found['T1'])}
+    stats = json.loads(src.ssh('cat /data/send.json'))
+    sent = (stats.get('bytes_source_to_dest') or {}).get('total', 0)
+    pages = stats.get('pages') or {}
+    return times, {'elapsed': round(times['t1'] - times['t0'], 3), 'bytes_sent': sent, 'pages_sent': pages.get('sent'),
+                   'pages_reused': pages.get('reused'), 'ok': True}
+
+
+def check_copy(vm, target, checks, pgbin):
+    """Start the copy (it recovers from its own WAL), then TPC-C's consistency conditions and, if asked,
+    pg_amcheck. Every condition counts its violations; all must be zero."""
+    result = {'checks': checks}
+    started = time.time()
+    _start(vm, pgbin, target, port=5434, extra='-c listen_addresses= -c max_connections=50 -c shared_buffers=1GB')
+    result['start_s'] = round(time.time() - started, 1)
+    try:
+        if 'consistency' in checks:
+            out = vm.ssh(f'{_psql(pgbin, 5434, "tpcc")} -c "{" ".join(CONSISTENCY.split())}"', timeout=24 * 3600)
+            result['consistency'] = json.loads(out.strip().splitlines()[-1])
+        if 'amcheck' in checks:
+            # --install-missing: the copy gets the amcheck extension it needs (the copy is thrown away after).
+            out = vm.ssh(f'{pgbin}/pg_amcheck -h /tmp -p 5434 -U postgres --all --install-missing --jobs 8 2>&1 '
+                         f'&& echo AMCHECK_OK', check=False, timeout=24 * 3600)
+            result['amcheck'] = 'ok' if 'AMCHECK_OK' in out else out[-600:]
+    finally:
+        _stop(vm, pgbin, target, check=False)
+    c = result.get('consistency', {})
+    result['ok'] = (('consistency' not in checks or (c.get('districts', 0) > 0 and all(
+        v == 0 for k, v in c.items() if k != 'districts'))) and result.get('amcheck', 'ok') == 'ok')
+    return result
+
+
+# ---- the cloud run --------------------------------------------------------------------------------------------
+
+def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None) -> dict:
+    """Create the three VMs, install, run the session, always delete them, then the analysis."""
+    from bench import gcp
+    step = steps.step if steps else no_steps
+    h = cfg.hammerdb
+    tag = (re.sub(r'[^a-z0-9]', '', cfg.name.lower())[-10:] or 'run') + secrets.token_hex(2)
+    expires = int(time.time() + cfg.ttl_minutes * 60)
+    labels = f'{gcp.BASE_LABELS},pgd-bench={tag},pgd-expires={expires}'
+    src = gcp.VM(f'pgd-hdb-{tag}-src', cfg.zones[0])
+    dst = gcp.VM(f'pgd-hdb-{tag}-dst', cfg.zones[1])
+    drv = gcp.VM(f'pgd-hdb-{tag}-drv', cfg.zones[0])
+    created, lock = [], threading.Lock()
+    mon = Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    facts = {}
+
+    def create(vm, machine, data_disk):
+        disk = ([f'--create-disk=name={vm.name}-data,size={cfg.disk_gb},type={cfg.disk_type},device-name=data,'
+                 'auto-delete=yes'] if data_disk else [])
+        out = gcp.gcloud('compute', 'instances', 'create', vm.name, '--zone', vm.zone, '--machine-type', machine,
+                         '--image-family', gcp.IMAGE[0], '--image-project', gcp.IMAGE[1],
+                         '--boot-disk-size', f'{cost.BOOT_GB if data_disk else 50}GB', '--boot-disk-type', 'pd-balanced',
+                         *disk, *(['--min-cpu-platform', cfg.cpu_platform] if cfg.cpu_platform else []),
+                         '--labels', labels, '--format=json')
+        with lock:
+            created.append(vm)
+        vm.ip = json.loads(out.stdout)[0]['networkInterfaces'][0]['networkIP']
+
+    try:
+        log(f'creating {src.name}, {dst.name} ({cfg.machine}) and {drv.name} ({h["driver_machine"]}) …')
+        with step('vms'):
+            with ThreadPoolExecutor(3) as pool:
+                list(pool.map(lambda args: create(*args), ((src, cfg.machine, True), (dst, cfg.machine, True),
+                                                           (drv, h['driver_machine'], False))))
+            for vm in (src, dst, drv):
+                for _ in range(40):
+                    if subprocess.run(vm.ssh_argv('true'), capture_output=True).returncode == 0:
+                        break
+                    time.sleep(5)
+                else:
+                    raise RuntimeError(f'{vm.name}: ssh never became ready')
+        log('installing PostgreSQL, the code and HammerDB …')
+        with step('install'):
+            tarball = run_dir / 'code.tgz'
+            gcp._code_tarball(tarball)
+            pg18 = h['case'] == 'upgrade'
+
+            def install(vm):
+                vm.scp_to(tarball, 'code.tgz')
+                if vm is drv:
+                    vm.ssh(INSTALL_DRIVER.format(image=h['image']), timeout=1800)
+                else:
+                    vm.ssh(gcp.PROVISION, timeout=1800)
+                    if pg18:
+                        vm.ssh(INSTALL_PG18, timeout=1800)
+
+            with ThreadPoolExecutor(3) as pool:
+                list(pool.map(install, (src, dst, drv)))
+            tarball.unlink()
+            facts['image_digest'] = drv.ssh(f"sudo docker image inspect {h['image']} --format '{{{{index .RepoDigests 0}}}}'",
+                                            check=False).strip()
+        driver = Driver(drv.ssh, '$HOME/pgd/benchmarks/workloads/hammerdb')
+        facts.update(session(cfg, src, dst, driver, run_dir, log, steps, mon, gcp))
+        facts['vms'] = {'source': src.name, 'destination': dst.name, 'driver': drv.name, 'zones': cfg.zones}
+        return facts
+    finally:
+        if created and not keep:
+            log('deleting the VMs …')
+            with step('delete'), ThreadPoolExecutor(3) as pool:
+                list(pool.map(lambda vm: gcp.gcloud('compute', 'instances', 'delete', vm.name, '--zone', vm.zone,
+                                                    '--quiet', check=False), created))
+        elif steps:
+            steps.skip('delete')
+        if mon.on and facts.get('lane_ends'):
+            with step('analyze'):
+                gcp._monitor_finish(mon, cfg, [vm.name for vm in created], facts['lane_ends'], run_dir, log)
+
+
+INSTALL_DRIVER = """set -e
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update > /dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y docker.io > /dev/null
+mkdir -p ~/pgd && tar -xzf ~/code.tgz -C ~/pgd
+sudo docker pull -q {image} > /dev/null
+"""
+INSTALL_PG18 = """set -e
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-common > /dev/null
+sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null 2>&1
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-18 > /dev/null
+sudo systemctl stop postgresql > /dev/null 2>&1 || true
+"""

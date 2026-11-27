@@ -48,8 +48,17 @@ def host_id() -> str:
 
 
 def rule(cfg: RunConfig, kind: str) -> float:
-    fixed, per_gb = RULES[cfg.where][kind]
     gb = cfg.database_bytes / 1e9
+    if cfg.workload == 'hammerdb':
+        h = cfg.hammerdb
+        if kind == 'build':
+            return 300 + 15 * gb  # a guess until a run measures HammerDB's build here
+        if kind == 'copy':
+            return 60 + 2 * gb * 1000 / 300  # the old copy, then the source's snapshot S0
+        if kind.startswith('lane:'):
+            minutes = h['gap_minutes'] + h['after_minutes']
+            return 60 * minutes + 3 * gb * 1000 / 300 + 4 * gb  # reset, copy, check (rough, at ~300 MB/s)
+    fixed, per_gb = RULES[cfg.where][kind]
     seconds = fixed + per_gb * gb
     if kind == 'lane:pg_basebackup' and cfg.where == 'gcp':
         seconds += gb * 1000 / min(cost.DISK_MBPS.get(cfg.disk_type, 200), cost.link_mbps(cfg.link))
@@ -99,8 +108,10 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
         add('install', 'Install PostgreSQL and the code')
         if cfg.monitor.get('enabled'):
             add('calibrate', 'Install the profiling tools; measure disk, link and hashing ceilings')
-    add('build', 'Build the database')
-    add('copy', 'Take the old copy, then change 1% of rows')
+    add('build', 'Build the HammerDB database, then vacuum and freeze it' if cfg.workload == 'hammerdb'
+        else 'Build the database')
+    add('copy', 'Take the old copy, and keep the source as it was then' if cfg.workload == 'hammerdb'
+        else 'Take the old copy, then change 1% of rows')
     for lane in cfg.lanes():
         add('lane:' + lane['id'], lane['label'], kind='lane:' + lane['method'], lane=lane['id'])
     if cfg.where == 'gcp':

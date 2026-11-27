@@ -56,8 +56,10 @@ def fio(directory, name, rw, bs, depth, seconds, size_mib=None):
 
 def disk(directory, seconds):
     try:
-        write = fio(directory, 'write', 'write', '1M', 16, seconds)
-        written = max(256, int(write['mib_s'] * seconds * 0.9))
+        size = min(8 << 10, shutil.disk_usage(directory).free // 4 >> 20)
+        write = fio(directory, 'write', 'write', '1M', 16, seconds, size)
+        # A time-based write wraps around the file, so what was written is at most the file's size.
+        written = max(256, min(size, int(write['mib_s'] * seconds * 0.9)))
         result = {'write_seq': write, 'read_seq': fio(directory, 'read', 'read', '1M', 16, seconds, written),
                   'read_rand_8k': fio(directory, 'randread', 'randread', '8k', 32, max(5, seconds // 2), written)}
     finally:
