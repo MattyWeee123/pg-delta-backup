@@ -212,7 +212,7 @@ def hammer_session(a, src, dst, run_dir, log):
     driver = hammer.Driver(local, str(REPO / 'benchmarks' / 'workloads' / 'hammerdb'), network=NET, sudo=False)
     mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
     started = time.time()
-    facts = hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp)
+    facts = hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'session took {time.time() - started:.0f} s; analysis …')
     gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
     write = {k: facts[k] for k in ('case', 'build_s', 'database_bytes', 'old_copy_s', 'snapshot_s')}

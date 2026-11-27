@@ -133,9 +133,10 @@ def _stop(vm, pgbin, datadir, check=True):
 
 
 def session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, steps=None,
-            mon: Monitor | None = None, gcp=None) -> dict:
+            mon: Monitor | None = None, gcp=None, trusted=None) -> dict:
     """Everything after the VMs exist and PostgreSQL is installed: calibration, the HammerDB database, the old
-    copy, then each lane. `gcp` is bench.gcp (its lane and profiling helpers)."""
+    copy, then each lane. `gcp` is bench.gcp (its lane and profiling helpers). `trusted`: the addresses (CIDR)
+    the throwaway server lets in without a password: the destination and the driver."""
     from bench import gcp as gcp_module
     gcp = gcp or gcp_module
     step = steps.step if steps else no_steps
@@ -150,13 +151,15 @@ def session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, 
         with step('calibrate'):
             gcp._monitor_session(mon, cfg, src, dst, run_dir)
     settings = '\n'.join(f'{k} = {v}' for k, v in h['pg'].items())
+    hba = ''.join(f'host all all {a} trust\\nhost replication all {a} trust\\n'
+                  for a in (trusted or [f'{dst.ip}/32']))
     log(f"building the HammerDB database ({h['warehouses']} warehouses, {h['build_vus']} users) …")
     with step('build'):
         started = time.time()
         src.ssh(f"""set -e
 {PG17}/initdb -D /data/S -U postgres --data-checksums -A trust -E UTF8 --locale=C.UTF-8 > /dev/null
 printf "listen_addresses = '*'\\n{settings}\\n" >> /data/S/postgresql.conf
-printf 'host all all 0.0.0.0/0 trust\\nhost replication all 0.0.0.0/0 trust\\n' >> /data/S/pg_hba.conf""")
+printf '{hba}' >> /data/S/pg_hba.conf""")
         _start(src, PG17, '/data/S')
         src.ssh(f"{_psql(PG17)} -c \"ALTER USER postgres PASSWORD '{PASSWORD}'\"")
         env = {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': PASSWORD, 'TPCC_WAREHOUSES': h['warehouses'],
@@ -397,7 +400,8 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
             facts['image_digest'] = drv.ssh(f"sudo docker image inspect {h['image']} --format '{{{{index .RepoDigests 0}}}}'",
                                             check=False).strip()
         driver = Driver(drv.ssh, '$HOME/pgd/benchmarks/workloads/hammerdb')
-        facts.update(session(cfg, src, dst, driver, run_dir, log, steps, mon, gcp))
+        facts.update(session(cfg, src, dst, driver, run_dir, log, steps, mon, gcp,
+                             trusted=[f'{dst.ip}/32', f'{drv.ip}/32']))
         facts['vms'] = {'source': src.name, 'destination': dst.name, 'driver': drv.name, 'zones': cfg.zones}
         return facts
     finally:
