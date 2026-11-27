@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from bench import cost, engine
-from bench.config import RunConfig
+from bench.config import SERVER_METHODS, RunConfig
 from bench.lanes import copy_events, merge_gauges, pump_pg_basebackup
 from bench.steps import no_steps
 from pgdelta.events import EventLog
@@ -217,10 +217,14 @@ def run_gcp(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=
         where = 'aid % 100 = 0' if cfg.change == 'uniform' else f'aid <= {rows // 100}'
         psql = f'{PGBIN}/psql -h /tmp -U postgres -qAt postgres'
         log(f'building the database (scale {cfg.scale}) and the old copy …')
+        # PG17's incremental backup needs WAL summaries from before B was taken
+        summarize = ("echo 'summarize_wal = on' >> /data/S/postgresql.conf" if 'pg_incremental' in cfg.methods
+                     else 'true')
         with step('build'):
             src.ssh(f"""set -e
 {PGBIN}/initdb -D /data/S -U postgres --data-checksums -A trust -E UTF8 --locale=C.UTF-8 > /dev/null
 echo "listen_addresses = '*'" >> /data/S/postgresql.conf
+{summarize}
 printf 'host all all {dst.ip}/32 trust\\nhost replication all {dst.ip}/32 trust\\n' >> /data/S/pg_hba.conf
 {PGBIN}/pg_ctl -D /data/S -l /data/S.log -w start -o '-p 5432 -c unix_socket_directories=/tmp' > /dev/null
 {PGBIN}/pgbench -i -s {cfg.scale} -h /tmp -U postgres postgres > /dev/null 2>&1""")
@@ -235,10 +239,10 @@ printf 'host all all {dst.ip}/32 trust\\nhost replication all {dst.ip}/32 trust\
         for lane in cfg.lanes():
             with step('lane:' + lane['id']):
                 lane_id, path = lane['id'], run_dir / f"events-{lane['id']}.jsonl"
-                if lane['method'] == 'pg_basebackup' and not running:
+                if lane['method'] in SERVER_METHODS and not running:
                     src.ssh(f"{PGBIN}/pg_ctl -D /data/S -l /data/S.log -w start -o '-p 5432 -c unix_socket_directories=/tmp' > /dev/null")
                     running = True
-                if lane['method'] != 'pg_basebackup' and running:
+                if lane['method'] not in SERVER_METHODS and running:
                     src.ssh(f'{PGBIN}/pg_ctl -D /data/S -m fast -w stop > /dev/null')
                     running = False
                 if lane['method'] == 'pgdelta-inplace':  # a fresh copy of B to patch, before caches drop
@@ -253,6 +257,8 @@ printf 'host all all {dst.ip}/32 trust\\nhost replication all {dst.ip}/32 trust\
                 time.sleep(0.5)
                 if lane['method'] == 'pg_basebackup':
                     times, result = _lane_pg_basebackup(src, dst, path, lane_id)
+                elif lane['method'] == 'pg_incremental':
+                    times, result = _lane_pg_incremental(src, dst, path, lane_id, expect)
                 else:
                     times, result = _lane_pgdelta(src, dst, path, lane, run_dir, facts['database_bytes'], expect)
                 lane_raw = raw / lane_id
@@ -272,7 +278,7 @@ printf 'host all all {dst.ip}/32 trust\\nhost replication all {dst.ip}/32 trust\
         checked = [lane for lane in facts['lanes'].values() if 'match' in lane]
         facts['verify'] = {'source': expect, 'copy': checked[0]['copy'] if checked else None,
                            'checked': bool(checked), 'match': all(lane['match'] for lane in checked)}
-        log(f"copy check: source {expect}, {len(checked)} pgdelta copies: "
+        log(f"copy check: source {expect}, {len(checked)} copies started and compared: "
             f"{'all MATCH' if facts['verify']['match'] else 'MISMATCH'}")
         return facts
     finally:
@@ -293,8 +299,20 @@ def _rtt(src: VM, dst: VM) -> float | None:
 
 
 def _times(stderr_text: str) -> dict:
-    found = dict(re.findall(r'^(T[01]) ([\d.]+)$', stderr_text, re.M))
-    return {'t0': float(found['T0']), 't1': float(found['T1'])} if 'T0' in found and 'T1' in found else {}
+    """The VM's clock stamps a lane printed: T0 and T1, and TM between a two-step lane's steps."""
+    found = dict(re.findall(r'^(T[01M]) ([\d.]+)$', stderr_text, re.M))
+    if 'T0' not in found or 'T1' not in found:
+        return {}
+    return {'t0': float(found['T0']), 't1': float(found['T1']), **({'tm': float(found['TM'])} if 'TM' in found else {})}
+
+
+def _check_copy(dst: VM, target: str, expect: str) -> dict:
+    """Start the copy at `target` on the destination and compare its rows with the source's."""
+    copy = dst.ssh(f"""set -e
+{PGBIN}/pg_ctl -D {target} -l /data/check.log -w start -o '-p 5434 -c listen_addresses= -c unix_socket_directories=/tmp' > /dev/null
+{PGBIN}/psql -h /tmp -p 5434 -U postgres -qAt postgres -c "SELECT count(*), sum(abalance) FROM pgbench_accounts"
+{PGBIN}/pg_ctl -D {target} -m fast -w stop > /dev/null""").strip()
+    return {'copy': copy, 'match': copy == expect}
 
 
 def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str):
@@ -319,6 +337,40 @@ def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str):
     if rc:
         raise RuntimeError('pg_basebackup failed on the destination')
     return times, {'elapsed': elapsed, 'bytes_sent': total, 'total_bytes': total, 'ok': True}
+
+
+def _lane_pg_incremental(src: VM, dst: VM, path: Path, lane_id: str, expect: str):
+    """PostgreSQL 17's own way to refresh B: an incremental backup against B's manifest (only the blocks the
+    WAL summaries say changed since B, plus WAL), then pg_combinebackup of B and it into a full copy, which
+    is what can be started. Both steps are timed as one lane (TM marks the boundary); both sync to disk, as
+    pg_basebackup does. --copy-file-range lets the kernel copy B's unchanged blocks, as pgdelta's new copy
+    does. The copy is started and checked like pgdelta's."""
+    events = EventLog(path, method=lane_id)
+    events.emit('start')
+    command = (f'rm -rf /data/inc /data/comb; echo T0 $(date +%s.%N); '
+               f'{PGBIN}/pg_basebackup -h {src.ip} -U postgres -D /data/inc --incremental=/data/B/backup_manifest '
+               f'-X stream -c fast -P; rc=$?; echo TM $(date +%s.%N); '
+               f'if [ $rc -eq 0 ]; then {PGBIN}/pg_combinebackup --copy-file-range -o /data/comb /data/B /data/inc; '
+               f'rc=$?; fi; echo T1 $(date +%s.%N); exit $rc')
+    proc = dst.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_text = io.StringIO()
+    reader = threading.Thread(target=lambda: out_text.write(proc.stdout.read().decode()), daemon=True)
+    reader.start()
+    sent = pump_pg_basebackup(proc.stderr, events, sent=True)
+    rc = proc.wait()
+    reader.join()
+    times = _times(out_text.getvalue())
+    if rc or not times:
+        events.close()
+        raise RuntimeError('the PG17 incremental backup or pg_combinebackup failed on the destination')
+    elapsed = round(times['t1'] - times['t0'], 4)
+    events.emit('done', ok=True, elapsed=elapsed, bytes_sent=sent, total_bytes=sent)
+    events.close()
+    result = {'elapsed': elapsed, 'bytes_sent': sent, 'total_bytes': sent, 'ok': True,
+              'backup_s': round(times['tm'] - times['t0'], 4), 'combine_s': round(times['t1'] - times['tm'], 4)}
+    result.update(_check_copy(dst, '/data/comb', expect))
+    dst.ssh('rm -rf /data/inc /data/comb')
+    return times, result
 
 
 def _lane_pgdelta(src: VM, dst: VM, path: Path, lane: dict, run_dir: Path, total: int, expect: str):
@@ -357,11 +409,7 @@ def _lane_pgdelta(src: VM, dst: VM, path: Path, lane: dict, run_dir: Path, total
     stats = run_dir / f'stats-{lane_id}.json'
     src.scp_from('/data/send.json', stats)
     result = engine.facts(stats, times['t1'] - times['t0'], total)
-    result['copy'] = dst.ssh(f"""set -e
-{PGBIN}/pg_ctl -D {target} -l /data/check.log -w start -o '-p 5434 -c listen_addresses= -c unix_socket_directories=/tmp' > /dev/null
-{PGBIN}/psql -h /tmp -p 5434 -U postgres -qAt postgres -c "SELECT count(*), sum(abalance) FROM pgbench_accounts"
-{PGBIN}/pg_ctl -D {target} -m fast -w stop > /dev/null""").strip()
-    result['match'] = result['copy'] == expect
+    result.update(_check_copy(dst, target, expect))
     dst.ssh(f'rm -rf {target}')
     return times, result
 

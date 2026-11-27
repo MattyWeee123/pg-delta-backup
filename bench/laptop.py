@@ -1,8 +1,10 @@
 """Laptop runs: a real PostgreSQL cluster on this machine, refreshed by each method, recorded live.
 
-The lanes run one after another, so they don't compete for the laptop's disk. pg_basebackup's lanes
-run first, because they need the server running; pgdelta's read the stopped data directory. At the end
-the last pgdelta copy is started and its rows compared with the source.
+The lanes run one after another, so they don't compete for the laptop's disk. pg_basebackup's and the
+PG17 incremental's lanes run first, because they need the server running; pgdelta's read the stopped data
+directory. Every pgdelta and PG17 incremental copy is started and its rows compared with the source. When the
+incremental is asked for, S runs with summarize_wal on and B is a pg_basebackup of S (it needs B's manifest);
+otherwise B is a file copy of the stopped S.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from bench.config import RunConfig
+from bench.config import SERVER_METHODS, RunConfig
 from bench.lanes import pump_pg_basebackup
 from bench import engine
 from bench.steps import no_steps
@@ -59,7 +61,8 @@ def run_laptop(cfg: RunConfig, run_dir: Path, work: Path, pgbin: Path, log=print
 
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    for d in ('S', 'B', 'O', 'O1', 'Bw', 'full'):
+    incremental = 'pg_incremental' in cfg.methods
+    for d in ('S', 'B', 'O', 'O1', 'Bw', 'full', 'inc', 'comb'):
         shutil.rmtree(work / d, ignore_errors=True)
     found = re.search(r'\d+(?:\.\d+)+', run(pgbin / 'postgres', '--version', capture_output=True, text=True).stdout)
     facts = {'postgres': found.group(0) if found else 'unknown', 'machine': os.uname().machine,
@@ -69,13 +72,21 @@ def run_laptop(cfg: RunConfig, run_dir: Path, work: Path, pgbin: Path, log=print
         with step('build'):
             run(pgbin / 'initdb', '-D', work / 'S', '-U', 'postgres', '--data-checksums', '-A', 'trust',
                 stdout=subprocess.DEVNULL)
+            if incremental:
+                with open(work / 'S' / 'postgresql.conf', 'a') as conf:
+                    conf.write('summarize_wal = on\n')
             ctl('start', work / 'S', 55432)
             run(pgbin / 'pgbench', '-i', '-s', cfg.scale, '-h', '127.0.0.1', '-p', 55432, '-U', 'postgres', 'postgres',
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             ctl('stop', work / 'S')
         with step('copy'):
-            shutil.copytree(work / 'S', work / 'B', symlinks=True)
-            ctl('start', work / 'S', 55432)
+            if incremental:  # a real base backup: the incremental needs its manifest
+                ctl('start', work / 'S', 55432)
+                run(pgbin / 'pg_basebackup', '-h', '127.0.0.1', '-p', 55432, '-U', 'postgres', '-D', work / 'B',
+                    '-X', 'stream', '-c', 'fast')
+            else:
+                shutil.copytree(work / 'S', work / 'B', symlinks=True)
+                ctl('start', work / 'S', 55432)
             sql(55432, f'UPDATE pgbench_accounts SET abalance = abalance + 7 WHERE {where_clause(cfg)}', 'CHECKPOINT')
             expect = sql(55432, 'SELECT count(*), sum(abalance) FROM pgbench_accounts')
             facts['database_bytes'] = sum(f.stat().st_size for f in (work / 'S').rglob('*') if f.is_file())
@@ -84,10 +95,12 @@ def run_laptop(cfg: RunConfig, run_dir: Path, work: Path, pgbin: Path, log=print
             path = run_dir / f"events-{lane['id']}.jsonl"
             log(f"lane {lane['id']} …")
             with step('lane:' + lane['id']):
-                if lane['method'] == 'pg_basebackup':
-                    if not running:
-                        ctl('start', work / 'S', 55432)
-                        running = True
+                if lane['method'] in SERVER_METHODS and not running:
+                    ctl('start', work / 'S', 55432)
+                    running = True
+                if lane['method'] == 'pg_incremental':
+                    facts['lanes'][lane['id']] = _incremental(pgbin, work, path, lane['id'], env, expect, ctl, sql)
+                elif lane['method'] == 'pg_basebackup':
                     shutil.rmtree(work / 'full', ignore_errors=True)
                     events = EventLog(path, method=lane['id'])
                     events.emit('start')
@@ -127,15 +140,46 @@ def run_laptop(cfg: RunConfig, run_dir: Path, work: Path, pgbin: Path, log=print
         if running:
             ctl('stop', work / 'S')
     finally:
-        for d in ('S', 'O', 'O1', 'Bw'):
+        for d in ('S', 'O', 'O1', 'Bw', 'comb'):
             if (work / d / 'postmaster.pid').exists():
                 subprocess.run([str(pgbin / 'pg_ctl'), '-D', str(work / d), '-m', 'fast', '-w', 'stop'],
                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     checked = [lane for lane in facts['lanes'].values() if 'match' in lane]
     facts['verify'] = {'source': expect, 'copy': checked[0]['copy'] if checked else None,
                        'match': all(lane['match'] for lane in checked), 'checked': bool(checked)}
-    log(f"copy check: source {expect}, {len(checked)} pgdelta copies: {'all MATCH' if facts['verify']['match'] else 'MISMATCH'}")
+    log(f"copy check: source {expect}, {len(checked)} copies started and compared: "
+        f"{'all MATCH' if facts['verify']['match'] else 'MISMATCH'}")
     return facts
+
+
+def _incremental(pgbin: Path, work: Path, path: Path, lane_id: str, env: dict, expect: str, ctl, sql) -> dict:
+    """PostgreSQL 17's own refresh of B: an incremental backup against B's manifest, then pg_combinebackup of
+    B and it into a full copy (default copy mode: copy_file_range is Linux-only). Both steps are timed."""
+    for d in ('inc', 'comb'):
+        shutil.rmtree(work / d, ignore_errors=True)
+    events = EventLog(path, method=lane_id)
+    events.emit('start')
+    proc = subprocess.Popen([str(pgbin / 'pg_basebackup'), '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres',
+                             '-D', str(work / 'inc'), f"--incremental={work / 'B' / 'backup_manifest'}",
+                             '-X', 'stream', '-c', 'fast', '-P'], stderr=subprocess.PIPE, env=env)
+    sent = pump_pg_basebackup(proc.stderr, events, sent=True)
+    if proc.wait():
+        raise RuntimeError('the PG17 incremental backup failed')
+    backup_s = time.perf_counter() - events.started
+    subprocess.run([str(pgbin / 'pg_combinebackup'), '-o', str(work / 'comb'), str(work / 'B'), str(work / 'inc')],
+                   check=True, env=env, stdout=subprocess.DEVNULL)
+    elapsed = round(time.perf_counter() - events.started, 4)
+    events.emit('done', ok=True, elapsed=elapsed, bytes_sent=sent, total_bytes=sent)
+    events.close()
+    result = {'elapsed': elapsed, 'bytes_sent': sent, 'total_bytes': sent, 'backup_s': round(backup_s, 4),
+              'combine_s': round(elapsed - backup_s, 4)}
+    ctl('start', work / 'comb', 55434)
+    result['copy'] = sql(55434, 'SELECT count(*), sum(abalance) FROM pgbench_accounts')
+    ctl('stop', work / 'comb')
+    result['match'] = result['copy'] == expect
+    for d in ('inc', 'comb'):
+        shutil.rmtree(work / d, ignore_errors=True)
+    return result
 
 
 def _retag(path: Path, lane_id: str) -> None:

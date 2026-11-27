@@ -123,6 +123,36 @@ class Cost(unittest.TestCase):
         self.assertEqual(small['vcpus'], 8)
 
 
+    def test_the_pg17_incremental_runs_with_the_server_methods_and_plans_like_them(self):
+        cfg = config.load({'methods': ['pgdelta', 'pg_incremental', 'pg_basebackup']})
+        self.assertEqual([lane['method'] for lane in cfg.lanes()], ['pg_basebackup', 'pg_incremental', 'pgdelta'])
+        self.assertEqual(cfg.lanes()[1]['label'], 'PG17 incremental + pg_combinebackup')
+        self.assertNotIn('pg_incremental', config.DEFAULT_METHODS)  # opt-in: it changes how S and B are made
+        for where in ('laptop', 'gcp'):
+            plan = steps.plan(config.load({'where': where, 'methods': ['pg_incremental']}))
+            lane = [s for s in plan if s['id'] == 'lane:pg_incremental'][0]
+            self.assertGreater(lane['expect'], 0)
+
+
+class Lanes(unittest.TestCase):
+    def test_two_step_lanes_stamp_their_boundary(self):
+        stamps = 'T0 100.25\nprogress\nTM 103.5\nT1 110.75\n'
+        self.assertEqual(gcp._times(stamps), {'t0': 100.25, 't1': 110.75, 'tm': 103.5})
+        self.assertEqual(gcp._times('T0 1.0\nT1 2.0\n'), {'t0': 1.0, 't1': 2.0})
+        self.assertEqual(gcp._times('T0 1.0\n'), {})
+
+    def test_an_incremental_reports_what_it_sent_not_the_estimate(self):
+        import io
+        from bench.lanes import pump_pg_basebackup
+        progress = b'1000/900000 kB (0%), 0/1 tablespace\r24000/900000 kB (2%), 1/1 tablespace\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            from pgdelta.events import EventLog
+            for sent, expect in ((True, 24000 * 1024), (False, 900000 * 1024)):
+                events = EventLog(Path(tmp) / f'{sent}.jsonl', method='x')
+                self.assertEqual(pump_pg_basebackup(io.BytesIO(progress), events, sent=sent), expect)
+                events.close()
+
+
 FACTS = {'database_bytes': 750_000_000, 'postgres': '17.6', 'rtt_ms': 0.3,
          'vms': {'deleted': True},
          'lanes': {'pg_basebackup': {'elapsed': 10.0, 'bytes_sent': 700_000_000, 'total_bytes': 700_000_000},
@@ -146,6 +176,17 @@ class Report(unittest.TestCase):
             self.assertIn('match the source', markdown)
             self.assertTrue((run_dir / 'charts' / 'times.svg').read_text().startswith('<svg'))
             self.assertIn('polyline', (run_dir / 'charts' / 'pgdelta-timeline.svg').read_text())
+
+    def test_an_incremental_lane_is_reported_and_its_copy_checked(self):
+        facts = json.loads(json.dumps(FACTS))
+        facts['lanes']['pg_incremental'] = {'elapsed': 8.0, 'bytes_sent': 40_000_000, 'total_bytes': 40_000_000,
+                                            'backup_s': 2.0, 'combine_s': 6.0, 'copy': '5000000|350000', 'match': True}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config.load({'where': 'gcp', 'name': 'r2', 'methods': ['pg_basebackup', 'pg_incremental', 'pgdelta']},
+                              preset='quick')
+            markdown = report.write(Path(tmp), cfg, facts, cost.estimate(cfg))
+            self.assertIn('| PG17 incremental + pg_combinebackup | 8.00 s | 40.0 MB | 5.3% | – | – | match | 0.80× |',
+                          markdown)
 
 
 class Scrub(unittest.TestCase):

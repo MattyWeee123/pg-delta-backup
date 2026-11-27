@@ -7,7 +7,7 @@ from statistics import mean
 
 from bench.config import RunConfig
 
-COLORS = {'pg_basebackup': '#8a93a6', 'pgdelta': '#2459c4', 'pgdelta-inplace': '#2c7a4c'}
+COLORS = {'pg_basebackup': '#8a93a6', 'pg_incremental': '#b36b00', 'pgdelta': '#2459c4', 'pgdelta-inplace': '#2c7a4c'}
 SERIES = (('link_MBps', 'link (source sends)', '#2459c4'), ('src_read_MBps', 'source disk read', '#2c7a4c'),
           ('dst_read_MBps', 'dest disk read', '#c46a12'), ('dst_write_MBps', 'dest disk write', '#a8322b'))
 
@@ -112,8 +112,8 @@ def write(run_dir: Path, cfg: RunConfig, facts: dict, estimate: dict | None = No
         lines.append(f"| {lane['label']} | {r['elapsed']:.2f} s | {fmt_bytes(r['bytes_sent'])} | {share} | "
                      f"{sent_cell} | {reused_cell} | {check} | {ratio} |")
     lines += ['', 'Every lane is timed the same way: on the machine doing the work, from just before the command '
-              'starts to just after it exits. Each pgdelta copy is started with PostgreSQL and its rows compared '
-              "with the source's (the copy check)."]
+              'starts to just after it exits. Each pgdelta and PG17 incremental copy is started with PostgreSQL and its '
+              "rows compared with the source's (the copy check)."]
     verify = facts.get('verify', {})
     if base:
         lines += ['', "`pg_basebackup` skips old WAL and temporary files, so it sends less than S's whole directory."]

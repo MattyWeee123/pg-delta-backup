@@ -13,7 +13,13 @@ import re
 import time
 from dataclasses import asdict, dataclass, field, fields
 
-METHODS = ('pg_basebackup', 'pgdelta', 'pgdelta-inplace')  # pgdelta's two arms: bench/engine.py
+METHODS = ('pg_basebackup', 'pg_incremental', 'pgdelta', 'pgdelta-inplace')  # pgdelta's two arms: bench/engine.py
+# Methods that copy a running server, so their lanes run first, before pgdelta's stop it. pg_incremental is
+# PostgreSQL 17's incremental backup against B's manifest, then pg_combinebackup of B and it into a full copy;
+# it needs summarize_wal on from before B was taken, which the runners turn on only when it is asked for.
+SERVER_METHODS = ('pg_basebackup', 'pg_incremental')
+LABELS = {'pg_basebackup': 'pg_basebackup (copies everything)',
+          'pg_incremental': 'PG17 incremental + pg_combinebackup'}
 DEFAULT_METHODS = ('pg_basebackup', 'pgdelta', 'pgdelta-inplace')
 CHANGES = ('hot', 'uniform')
 LINK = re.compile(r'^(full|\d+(mbit|gbit))$')
@@ -75,9 +81,9 @@ class RunConfig:
         return self.scale * 15_000_000
 
     def lanes(self) -> list[dict]:
-        """One lane per method and repeat, in run order (pg_basebackup's first: it needs the server running)."""
-        from bench.engine import LABELS
-        labels = {'pg_basebackup': 'pg_basebackup (copies everything)', **LABELS}
+        """One lane per method and repeat, in run order (SERVER_METHODS first: they need the server running)."""
+        from bench import engine
+        labels = {**LABELS, **engine.LABELS}
         out = []
         for method in sorted(self.methods, key=METHODS.index):
             for k in range(1, self.repeats + 1):

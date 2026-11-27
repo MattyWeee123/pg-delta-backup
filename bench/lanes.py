@@ -11,9 +11,10 @@ from pgdelta.events import EventLog
 PROGRESS = re.compile(rb'(\d+)/(\d+) kB')
 
 
-def pump_pg_basebackup(stream, events: EventLog) -> int:
+def pump_pg_basebackup(stream, events: EventLog, sent: bool = False) -> int:
     """Read pg_basebackup's --progress output ('done/total kB') from `stream` until it ends, writing
-    progress events. Returns the total bytes it reported."""
+    progress events. Returns the total bytes it reported or, with `sent`, the bytes it last reported done:
+    an incremental backup's total is the server's estimate, which can stay above what it actually sent."""
     done_kb = total_kb = 0
     buffer = b''
     while True:
@@ -26,7 +27,7 @@ def pump_pg_basebackup(stream, events: EventLog) -> int:
         buffer = buffer[-64:]
         if events.due():
             events.emit('progress', bytes_sent=done_kb * 1024, total_bytes=total_kb * 1024)
-    return total_kb * 1024
+    return (done_kb if sent else total_kb) * 1024
 
 
 def copy_events(stream, path: Path, method: str) -> dict | None:

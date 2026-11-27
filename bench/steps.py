@@ -26,10 +26,11 @@ from bench.config import RunConfig
 
 # Seconds, as (fixed, per GB of database), measured with the engine restored on Nov 20 (bench/engine.py).
 RULES = {
-    'laptop': {'build': (1, 5), 'copy': (1, 2), 'lane:pg_basebackup': (0.5, 1.5), 'lane:pgdelta': (3, 2),
+    'laptop': {'build': (1, 5), 'copy': (1, 2), 'lane:pg_basebackup': (0.5, 1.5), 'lane:pg_incremental': (1, 3), 'lane:pgdelta': (3, 2),
                'lane:pgdelta-inplace': (5, 2),
                'check': (2, 0), 'publish': (5, 0)},
     'gcp': {'vms': (40, 0), 'install': (35, 0), 'build': (2, 15), 'copy': (5, 20), 'lane:pg_basebackup': (12, 0),
+            'lane:pg_incremental': (15, 12),
             'lane:pgdelta': (20, 25), 'lane:pgdelta-inplace': (25, 15),
             'delete': (30, 0), 'publish': (5, 0)},
 }
