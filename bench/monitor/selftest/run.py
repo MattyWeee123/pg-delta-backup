@@ -2,6 +2,7 @@
 
     python -m bench.monitor.selftest.run [--warehouses 4] [--keep]
     python -m bench.monitor.selftest.run --hammer [--case failover|upgrade]   (the HammerDB run, bench/hammer.py)
+    python -m bench.monitor.selftest.run --hammer --fail walsender|watchdog   (a copy made to fail: is the evidence kept?)
 
 Builds the image (bench/monitor/selftest/Dockerfile), starts a source and a destination container on one Docker
 network, each with its own /data volume, and drives them with bench/gcp.py's functions through a `docker exec`
@@ -88,6 +89,9 @@ def main(argv=None):
     ap.add_argument('--out', type=Path, default=None)
     ap.add_argument('--hammer', action='store_true', help="test bench/hammer.py's session instead")
     ap.add_argument('--case', default='failover', choices=('failover', 'upgrade'))
+    ap.add_argument('--fail', choices=('walsender', 'watchdog'),
+                    help="make the pg_basebackup copy fail (its server connection cut, or the free-space watchdog's "
+                         "floor raised) and check that the evidence is kept")
     a = ap.parse_args(argv)
     log = lambda m: print(time.strftime('%H:%M:%S'), m, flush=True)
     run_dir = a.out or Path(tempfile.mkdtemp(prefix='pgdmon-'))
@@ -98,9 +102,9 @@ def main(argv=None):
     names = ('pgdmon-src', 'pgdmon-dst')
     for name in names:
         docker('rm', '-f', name, check=False)
-        docker('volume', 'rm', '-f', f'{name}-data', check=False)
+        docker('volume', 'rm', '-f', f'{name}-data', f'{name}-spare', check=False)
         docker('run', '-d', '--init', '--shm-size=4g', '--name', name, '--network', NET, '--privileged',
-               '-v', f'{name}-data:/data',
+               '-v', f'{name}-data:/data', '-v', f'{name}-spare:/spare',  # the spare disk: its own volume
                IMAGE, 'sleep', 'infinity')  # --init: an init that reaps exited processes, as systemd does on a VM
     src, dst = DockerVM(names[0]), DockerVM(names[1])
     PG = gcp.PGBIN
@@ -109,7 +113,7 @@ def main(argv=None):
         gcp._code_tarball(tarball)
         for vm in (src, dst):
             vm.scp_to(tarball, '/tmp/code.tgz')
-            vm.ssh('sudo chown bench /data && mkdir -p ~/pgd && tar -xzf /tmp/code.tgz -C ~/pgd && '
+            vm.ssh('sudo chown bench /data /spare && mkdir -p ~/pgd && tar -xzf /tmp/code.tgz -C ~/pgd && '
                    '(mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs nodev /sys/kernel/tracing)')
         tarball.unlink()
         if a.hammer:
@@ -194,14 +198,15 @@ printf 'host all all 0.0.0.0/0 trust\\nhost replication all 0.0.0.0/0 trust\\n' 
         if not a.keep:
             docker('rm', '-f', 'pgdmon-load', *names, check=False)
             for name in names:
-                docker('volume', 'rm', '-f', f'{name}-data', check=False)
+                docker('volume', 'rm', '-f', f'{name}-data', f'{name}-spare', check=False)
 
 
 def hammer_session(a, src, dst, run_dir, log):
     """bench/hammer.py's session, as the cloud runs it, at a laptop size: HammerDB runs here in Docker."""
     from bench import hammer
     cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'machine': 'n2-standard-4', 'disk_gb': 10,
-                       'methods': ['pg_basebackup', 'pgdelta', 'pgdelta-inplace'],
+                       'spare_disk_gb': 10,
+                       'methods': ['pg_basebackup'] if a.fail else ['pg_basebackup', 'pgdelta', 'pgdelta-inplace'],
                        'monitor': {'cloud_metrics': False, 'pagediff': True},
                        'hammerdb': {'case': a.case, 'warehouses': a.warehouses, 'build_vus': 4, 'vus': 4,
                                     'gap_minutes': 1.0, 'before_minutes': 0.5, 'after_minutes': 0.5,
@@ -212,6 +217,8 @@ def hammer_session(a, src, dst, run_dir, log):
     driver = hammer.Driver(local, str(REPO / 'benchmarks' / 'workloads' / 'hammerdb'), network=NET, sudo=False)
     mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
     started = time.time()
+    if a.fail:
+        return hammer_failure(a, cfg, src, dst, driver, mon, run_dir, log)
     facts = hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'session took {time.time() - started:.0f} s; analysis …')
     gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
@@ -223,6 +230,70 @@ def hammer_session(a, src, dst, run_dir, log):
                           'phases': [(p['phase'], p['seconds']) for p in lane['phases']],
                           'pagediff': (lane.get('pagediff') or {}).get('changed_share')}))
     return 0
+
+
+def hammer_failure(a, cfg, src, dst, driver, mon, run_dir, log):
+    """The pg_basebackup copy made to fail, then a check that the run kept what explains it."""
+    import threading
+    from bench import hammer
+    psql = f'{gcp.PGBIN}/psql -h /tmp -U postgres -qAt postgres'
+    stop = threading.Event()
+    if a.fail == 'watchdog':  # any real disk is below a 99.9% floor: the watchdog must stop the copy
+        hammer.FREE_FLOOR, hammer.WATCH_EVERY = 0.999, 0.5
+    else:
+        def cut():  # once the timed copy starts (it writes /data/full), the server ends its connection
+            while not stop.is_set() and dst.ssh('test -d /data/full && echo yes', check=False).strip() != 'yes':
+                time.sleep(0.05)
+            while not stop.is_set():
+                out = src.ssh(f"{psql} -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                              f"WHERE backend_type = 'walsender'\"", check=False)
+                if 't' in out.split():
+                    log('  (cut pg_basebackup\'s connection on the source)')
+                    return
+                time.sleep(0.05)
+
+        threading.Thread(target=cut, daemon=True).start()
+    facts, error = {}, None
+    try:
+        hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'], facts=facts)
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        stop.set()
+    log(f'the session raised: {error}')
+    lane = run_dir / 'lanes' / 'pg_basebackup'
+    expected = {
+        'the copy failed': error is not None,
+        'the reason names the cause': bool(error) and (('watchdog' in error) if a.fail == 'watchdog'
+                                                      else ('pg_basebackup failed' in error and 'printed no error' not in error)),
+        'pg_basebackup\'s output kept': (run_dir / 'events-pg_basebackup.stderr').exists(),
+        'failure evidence for both VMs': all((run_dir / 'failure' / f'{r}-{k}.txt').exists()
+                                             for r in ('source', 'dest') for k in hammer.SALVAGE),
+        'free space in the evidence': '/spare' in (run_dir / 'failure' / 'source-disk.txt').read_text()
+        if (run_dir / 'failure' / 'source-disk.txt').exists() else False,
+        'PostgreSQL log in the evidence': 'S.log' in (run_dir / 'failure' / 'source-postgres-logs.txt').read_text()
+        if (run_dir / 'failure' / 'source-postgres-logs.txt').exists() else False,
+        'profiling fetched': (lane / 'host-source.jsonl').exists() and (lane / 'host-dest.jsonl').exists(),
+        'free space sampled': '"df"' in (lane / 'host-source.jsonl').read_text()
+        if (lane / 'host-source.jsonl').exists() else False,
+        'PostgreSQL poller fetched': (lane / 'pg-source.jsonl').exists(),
+        'new orders polled': '"orders"' in (lane / 'orders-source.jsonl').read_text()
+        if (lane / 'orders-source.jsonl').exists() else False,
+        'HammerDB log kept': (lane / 'hammerdb.log').exists(),
+        'meta marks the lane failed': (lane / 'meta.json').exists() and json.loads((lane / 'meta.json').read_text()).get('failed'),
+        'the lane end is recorded': len(facts.get('lane_ends', [])) == 1,
+    }
+    try:
+        lanes = analyze.analyze(run_dir)
+        expected['the analysis reads the failed lane'] = bool(lanes)
+        if lanes:
+            print(json.dumps({'workload': lanes[0]['workload'], 'disk_free': lanes[0]['disk_free']}))
+    except Exception as exc:
+        expected['the analysis reads the failed lane'] = False
+        log(f'analysis failed: {exc}')
+    for what, ok in expected.items():
+        log(f"  {'ok  ' if ok else 'FAIL'} {what}")
+    return 0 if all(expected.values()) else 1
 
 
 if __name__ == '__main__':

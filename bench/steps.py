@@ -53,11 +53,14 @@ def rule(cfg: RunConfig, kind: str) -> float:
         h = cfg.hammerdb
         if kind == 'build':
             return 300 + 15 * gb  # a guess until a run measures HammerDB's build here
+        spare = cost.spare_mbps(cfg)
         if kind == 'copy':
-            return 60 + 2 * gb * 1000 / 300  # the old copy, then the source's snapshot S0
+            return 60 + 2 * gb * 1000 / spare  # the old copy, then the source's snapshot S0, onto the spare disks
         if kind.startswith('lane:'):
             minutes = h['gap_minutes'] + h['after_minutes']
-            return 60 * minutes + 3 * gb * 1000 / 300 + 4 * gb  # reset, copy, check (rough, at ~300 MB/s)
+            # reset from the spare disk; the copy under load (rough: ~150 MB/s); the checks; true changed pages
+            pagediff = gb * 1000 / spare if kind == 'lane:pgdelta-inplace' and cfg.monitor.get('pagediff') else 0
+            return 60 * minutes + gb * 1000 / spare + gb * 1000 / 150 + 4 * gb + pagediff
     fixed, per_gb = RULES[cfg.where][kind]
     seconds = fixed + per_gb * gb
     if kind == 'lane:pg_basebackup' and cfg.where == 'gcp':

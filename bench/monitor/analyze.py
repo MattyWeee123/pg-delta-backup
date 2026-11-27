@@ -236,21 +236,40 @@ def pg_series(records, t0, t1):
                              'walsender_waits': dict(sender_waits.most_common(8)), 'walsender_ssl': ssl}
 
 
-def workload(records, window, t0, t1):
+def workload(records, window, t0, t1, orders=()):
     """The workload's commits per second before, during and after the copy (pg-source.jsonl), and the slowdown:
-    1 - during / before. Each rate is the change in commits over a segment's first and last poll."""
+    1 - during / before. Each rate is the change in commits over a segment's first and last poll. With the
+    new-orders poller's records (orders-source.jsonl), also new orders per minute in each segment, the number
+    Google's TPROC-C benchmark publishes."""
     w0, w1 = window
     rows = [(r['t'], sum(v[0] for v in r.get('db', {}).values())) for r in records if r.get('k') == 'q' and r.get('db')]
+    placed = [(r['t'], r['orders']) for r in orders if r.get('k') == 'o' and r.get('orders') is not None]
 
-    def rate(a, b):
-        seg = [x for x in rows if a <= x[0] <= b]
+    def rate(series, a, b, per=1.0):
+        seg = [x for x in series if a <= x[0] <= b]
         if len(seg) < 2 or seg[-1][0] <= seg[0][0]:
             return None
-        return round((seg[-1][1] - seg[0][1]) / (seg[-1][0] - seg[0][0]), 1)
+        return round((seg[-1][1] - seg[0][1]) / (seg[-1][0] - seg[0][0]) * per, 1)
 
-    before, during, after = rate(w0, t0), rate(t0, t1), rate(t1, w1)
-    return {'before_commits_s': before, 'during_commits_s': during, 'after_commits_s': after,
-            'slowdown': round(1 - during / before, 4) if before and during is not None else None}
+    before, during, after = rate(rows, w0, t0), rate(rows, t0, t1), rate(rows, t1, w1)
+    out = {'before_commits_s': before, 'during_commits_s': during, 'after_commits_s': after,
+           'slowdown': round(1 - during / before, 4) if before and during is not None else None}
+    if placed:
+        out.update(before_new_orders_min=rate(placed, w0, t0, 60), during_new_orders_min=rate(placed, t0, t1, 60),
+                   after_new_orders_min=rate(placed, t1, w1, 60))
+    return out
+
+
+def disk_free(records):
+    """The least free space each watched folder had during the profiling (the sampler's df), in bytes, with its
+    filesystem's size: a copy that dies with a full disk shows it here."""
+    head = next((r for r in records if r.get('k') == 'h'), {})
+    least = {}
+    for r in records:
+        for mount, free in (r.get('df') or {}).items():
+            if free is not None and (mount not in least or free < least[mount]):
+                least[mount] = free
+    return {m: {'min_free_bytes': v, 'size_bytes': (head.get('mounts') or {}).get(m)} for m, v in least.items()}
 
 
 def event_series(events, t0, t1, wall0):
@@ -413,13 +432,15 @@ def lane_report(lane_dir, session):
                     by[stack.split(';', 1)[0]] += us
                 profiles[path.stem]['seconds_by_process'] = {k: round(v / 1e6, 2) for k, v in by.most_common()}
     pg_rows = load_jsonl(lane_dir / 'pg-source.jsonl')
-    load = workload(pg_rows, meta['window'], t0, t1) if meta.get('window') else None
+    load = (workload(pg_rows, meta['window'], t0, t1, load_jsonl(lane_dir / 'orders-source.jsonl'))
+            if meta.get('window') else None)
     return {'lane': meta.get('arm') or lane_dir.name, 'method': meta.get('method'), 'elapsed_s': round(elapsed, 2),
             'workload': load, 'check': meta.get('check'), 'timing': meta.get('timing'),
             'phases': phases(meta, pg_x, events, recv), 'best_possible': best,
             'efficiency': round(best['seconds'] / elapsed, 3) if best['seconds'] else None,
             'bottleneck_share': shares, 'source': src_x, 'dest': dst_x, 'postgres': pg_x,
             'pagediff': load_json(lane_dir / 'pagediff.json'), 'profiles': profiles,
+            'disk_free': {'source': disk_free(src_rec), 'dest': disk_free(dst_rec)},
             'series': {'source': src, 'dest': dst, 'postgres': pg, 'sender': ev, 'receiver': rev,
                        'ratios': ratios, 'bottleneck': labels}}
 

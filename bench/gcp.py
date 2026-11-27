@@ -29,7 +29,7 @@ from bench import cost, engine
 from bench.monitor import limits as gcp_limits
 from bench.monitor.session import INSTALL as MONITOR_INSTALL, Monitor, merge_calibration, write_json
 from bench.config import RunConfig
-from bench.lanes import copy_events, merge_gauges, pump_pg_basebackup
+from bench.lanes import copy_events, error_lines, merge_gauges, pump_pg_basebackup
 from bench.steps import no_steps
 from pgdelta.events import EventLog
 from viz import sampler
@@ -82,14 +82,17 @@ def preflight(cfg: RunConfig) -> dict:
     family = cfg.machine.split('-')[0]
     need_cpus = report['estimate']['vcpus']
     ssd = cfg.disk_type in ('pd-balanced', 'pd-ssd')
-    need_ssd = 2 * cost.BOOT_GB + (2 * cfg.disk_gb if ssd else 0)
+    spare_ssd = cfg.spare_disk_type in ('pd-balanced', 'pd-ssd')
+    driver_boot = 50 if cfg.workload == 'hammerdb' else 0  # the HammerDB VM's pd-balanced boot disk
+    need_ssd = 2 * cost.BOOT_GB + driver_boot + (2 * cfg.disk_gb if ssd else 0) + (2 * cfg.spare_disk_gb if spare_ssd else 0)
+    need_hdd = (0 if ssd else 2 * cfg.disk_gb) + (0 if spare_ssd else 2 * cfg.spare_disk_gb)
     try:
         quotas = _quotas(cfg.region)
     except (subprocess.CalledProcessError, ValueError) as exc:
         report['problems'].append(f'could not read quotas: {exc}')
         return report
     checks = [('CPUS', need_cpus), (FAMILY_QUOTA.get(family, 'CPUS'), need_cpus), ('CPUS_ALL_REGIONS', need_cpus),
-              ('SSD_TOTAL_GB', need_ssd)] + ([] if ssd else [('DISKS_TOTAL_GB', 2 * cfg.disk_gb)])
+              ('SSD_TOTAL_GB', need_ssd)] + ([('DISKS_TOTAL_GB', need_hdd)] if need_hdd else [])
     for metric, need in checks:
         if metric in quotas:
             used, limit = quotas[metric]
@@ -164,8 +167,13 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update > /dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 > /dev/null
 sudo systemctl stop postgresql > /dev/null 2>&1 || true
 sudo systemctl disable postgresql > /dev/null 2>&1 || true
-sudo mkfs.ext4 -q -F /dev/disk/by-id/google-data
+# -m 0: no blocks held back for root (ext4 keeps 5% by default, which the database can't use)
+sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-data
 sudo mkdir -p /data && sudo mount -o noatime /dev/disk/by-id/google-data /data && sudo chown "$USER" /data
+if [ -e /dev/disk/by-id/google-spare ]; then  # the HammerDB run's spare disk: the pristine copies (bench/hammer.py)
+  sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-spare
+  sudo mkdir -p /spare && sudo mount -o noatime /dev/disk/by-id/google-spare /spare && sudo chown "$USER" /spare
+fi
 mkdir -p ~/pgd && tar -xzf ~/code.tgz -C ~/pgd
 {PGBIN}/postgres --version
 """
@@ -422,7 +430,9 @@ def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str, pgbin: str =
     out_text = io.StringIO()
     reader = threading.Thread(target=lambda: out_text.write(proc.stdout.read().decode()), daemon=True)
     reader.start()
-    total = pump_pg_basebackup(proc.stderr, events)
+    stderr_path = path.with_suffix('.stderr')  # everything pg_basebackup printed: its errors come here
+    with open(stderr_path, 'wb') as raw:
+        total = pump_pg_basebackup(proc.stderr, events, raw)
     rc = proc.wait()
     reader.join()
     times = _times(out_text.getvalue())
@@ -432,7 +442,8 @@ def _lane_pg_basebackup(src: VM, dst: VM, path: Path, lane_id: str, pgbin: str =
     events.emit('done', ok=rc == 0, elapsed=elapsed, bytes_sent=total, total_bytes=total)
     events.close()
     if rc:
-        raise RuntimeError('pg_basebackup failed on the destination')
+        said = error_lines(stderr_path.read_text(errors='replace'))
+        raise RuntimeError(f'pg_basebackup failed on the destination (exit {rc}): {said or "it printed no error"}')
     return times, {'elapsed': elapsed, 'bytes_sent': total, 'total_bytes': total, 'ok': True}
 
 

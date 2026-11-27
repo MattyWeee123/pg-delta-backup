@@ -2,16 +2,19 @@
 
     sudo python3 sampler.py --out /data/mon/host.jsonl [--interval 0.1] [--procs-every 5] [--sockets-every 10]
                             [--device sdb] [--iface ens4] [--peers 10.0.0.3,10.0.0.4] [--match REGEX]
+                            [--mounts /data,/spare]
 
 Each line holds raw, cumulative counters; the analysis (bench/monitor/analyze.py) takes differences. "k" is the
 kind of line:
 
-  h  header, once: interval, data device, interface, CPU count, clock ticks per second, page size, host name
+  h  header, once: interval, data device, interface, CPU count, clock ticks per second, page size, host name,
+     and each watched folder's filesystem size (--mounts)
   s  system, every interval: /proc/stat (each CPU's user, nice, system, idle, iowait, irq, softirq and steal
      ticks, context switches, runnable and blocked tasks), the data disk's /proc/diskstats (reads, merges,
      sectors, ms; writes, ...; in flight, busy ms, weighted ms: the queue), /proc/meminfo's page cache and dirty
      pages, /proc/vmstat's paging and reclaim counters, /proc/pressure's stall totals (cpu, io, memory; us),
-     the interface's bytes, packets and drops, and TCP's segments and retransmits (/proc/net/snmp)
+     the interface's bytes, packets and drops, TCP's segments and retransmits (/proc/net/snmp), and the free
+     bytes of each watched folder's filesystem ("df", from statvfs: a disk filling up shows here)
   p  processes whose command line matches --match, every --procs-every samples: per process its CPU ticks,
      /proc/<pid>/io (bytes asked for and bytes that reached the disk: the difference is the page cache),
      voluntary and forced context switches, and for a multi-threaded process each thread's CPU ticks and name
@@ -68,6 +71,15 @@ def data_device(mount='/data'):
         return None
     source = source.split('[', 1)[0]  # a bind mount or volume: '/dev/vdb1[/var/lib/docker/...]'
     return os.path.basename(os.path.realpath(source)) if source else None
+
+
+def free_bytes(path):
+    """(free bytes an unprivileged process can use, filesystem size) for the filesystem holding `path`."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
 
 def cpu_times(text):
@@ -197,8 +209,9 @@ def parse_ss(text, peers=()):
 
 class Sampler:
     def __init__(self, out, interval=0.1, procs_every=5, sockets_every=10, device=None, iface=None, peers=(),
-                 match=MATCH, proc='/proc', ss=('ss', '-tinH')):
+                 match=MATCH, proc='/proc', ss=('ss', '-tinH'), mounts=('/data', '/spare')):
         self.out, self.interval, self.proc = out, interval, proc
+        self.mounts = [m for m in mounts if free_bytes(m)]
         self.procs_every, self.sockets_every = max(1, procs_every), max(1, sockets_every)
         self.device = device or data_device()
         self.iface = iface or default_interface(proc)
@@ -219,7 +232,8 @@ class Sampler:
         self.write({'k': 'h', 't': time.time(), 'interval': self.interval, 'device': self.device,
                     'iface': self.iface, 'cpus': os.cpu_count(), 'hz': os.sysconf('SC_CLK_TCK'),
                     'page': os.sysconf('SC_PAGE_SIZE'), 'host': socket.gethostname(), 'peers': sorted(self.peers),
-                    'procs_every': self.procs_every, 'sockets_every': self.sockets_every})
+                    'procs_every': self.procs_every, 'sockets_every': self.sockets_every,
+                    'mounts': {m: free_bytes(m)[1] for m in self.mounts}})
 
     def system(self, now):
         cpus, extra = cpu_times(read(f'{self.proc}/stat', ''))
@@ -232,6 +246,8 @@ class Sampler:
             record['disk'] = disk_fields(read(f'{self.proc}/diskstats', ''), self.device)
         if self.iface:
             record['net'] = interface(read(f'{self.proc}/net/dev', ''), self.iface)
+        if self.mounts:
+            record['df'] = {m: (free_bytes(m) or (None,))[0] for m in self.mounts}
         self.write(record)
 
     def processes(self, now):
@@ -296,10 +312,12 @@ def main(argv=None):
     ap.add_argument('--iface')
     ap.add_argument('--peers', default='', help='comma-separated addresses whose connections are listed one by one')
     ap.add_argument('--match', default=MATCH)
+    ap.add_argument('--mounts', default='/data,/spare', help='comma-separated folders whose free space is recorded')
     a = ap.parse_args(argv)
     with open(a.out, 'a') as out:
         sampler = Sampler(out, a.interval, a.procs_every, a.sockets_every, a.device, a.iface,
-                          [p for p in a.peers.split(',') if p], a.match)
+                          [p for p in a.peers.split(',') if p], a.match,
+                          mounts=[m for m in a.mounts.split(',') if m])
 
         def stop(*_):
             sampler.stopped = True

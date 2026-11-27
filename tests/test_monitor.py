@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -277,8 +278,15 @@ if __name__ == '__main__':
 class HammerRun(unittest.TestCase):
     def test_options_and_config(self):
         from bench import config, hammer
-        cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 1000, 'machine': 'n2-highmem-16'})
+        cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 900, 'spare_disk_gb': 1800,
+                           'disk_type': 'pd-ssd', 'machine': 'n2-highmem-16'})
         self.assertEqual((cfg.hammerdb['warehouses'], cfg.hammerdb['vus'], cfg.hammerdb['case']), (3200, 256, 'failover'))
+        # 3,200 warehouses: 336 GB of data and 64 GiB of WAL, as the first full-size run measured (333 + 63)
+        self.assertAlmostEqual(cfg.database_bytes / 1e9, 404.7, places=0)
+        with self.assertRaises(ValueError):  # no spare disk for the pristine copies
+            config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 900, 'machine': 'n2-highmem-16'})
+        with self.assertRaises(ValueError):  # the database and its room to grow don't fit on 500 GB
+            config.load({'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 500, 'spare_disk_gb': 1800})
         for bad in ({'case': 'nope'}, {'vus': 0}, {'before_minutes': 20}, {'checks': ['x']}, {'pg': {'a;b': 1}}):
             with self.assertRaises(ValueError):
                 hammer.options(bad)
@@ -324,6 +332,96 @@ class HammerRun(unittest.TestCase):
         for needed in ('benchmarks/workloads/hammerdb/build_schema.tcl', 'benchmarks/workloads/hammerdb/run_timed.tcl',
                        'bench/monitor/sampler.py', 'bench/monitor/pagediff.py', 'pgdelta/sender.py'):
             self.assertIn(needed, names)
+
+    def test_cost_and_quota_count_the_spare_disks(self):
+        from bench import config, cost
+        base = {'where': 'gcp', 'workload': 'hammerdb', 'disk_gb': 900, 'disk_type': 'pd-ssd', 'machine': 'n2-highmem-16'}
+        with_spare = cost.hourly(config.load({**base, 'spare_disk_gb': 1800}))
+        more = cost.hourly(config.load({**base, 'spare_disk_gb': 3600}))
+        self.assertAlmostEqual(more - with_spare, 2 * 1800 * 0.04 / 730, places=3)  # hourly() rounds
+        self.assertAlmostEqual(cost.spare_mbps(config.load({**base, 'spare_disk_gb': 1800})), 226.8, places=1)
+
+    def test_watchdog_stops_the_copy_when_a_disk_fills(self):
+        from bench import hammer
+
+        class VM:
+            def __init__(self, name, free):
+                self.name, self.free = name, free
+
+            def ssh(self, command, check=True, timeout=None):
+                return f'{self.free} 1000\n' if command.startswith('df ') else ''
+
+        killed = []
+        roomy, full = VM('src', 600), VM('dst', 50)
+        with hammer.Watchdog([roomy, full], lambda: killed.append(1), every=0.01) as dog:
+            for _ in range(200):
+                if killed:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(killed, [1])
+        self.assertIn('dst', dog.reason)
+        self.assertIn('/data down to 0 GB free of 0 GB', dog.reason)
+        killed.clear()
+        with hammer.Watchdog([roomy], lambda: killed.append(1), every=0.01) as dog:
+            time.sleep(0.1)
+        self.assertEqual((killed, dog.reason, dog.lowest['src']), ([], None, 600))
+
+    def test_salvage_keeps_what_each_vm_answers(self):
+        from bench import hammer
+
+        class VM:
+            def __init__(self, fail):
+                self.fail = fail
+
+            def ssh(self, command, check=True, timeout=None):
+                if self.fail:
+                    raise RuntimeError('gone')
+                return f'ran: {command[:10]}'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hammer.salvage({'source': VM(False), 'dest': VM(True)}, Path(tmp), log=lambda m: None)
+            self.assertIn('ran: df', Path(tmp, 'failure', 'source-disk.txt').read_text())
+            self.assertIn('not saved: gone', Path(tmp, 'failure', 'dest-dmesg.txt').read_text())
+
+    def test_copy_error_lines(self):
+        from bench.lanes import error_lines, pump_pg_basebackup
+        import io
+        text = ('100/2000 kB (5%), 0/1 tablespace\r900/2000 kB (45%), 0/1 tablespace\r'
+                'pg_basebackup: error: could not write to file "x": No space left on device\n'
+                'pg_basebackup: removing data directory "/data/full"\n')
+        said = error_lines(text)
+        self.assertIn('No space left on device', said)
+        self.assertNotIn('kB (', said)
+
+        class Events:
+            def due(self):
+                return False
+
+            def emit(self, *a, **k):
+                pass
+
+        raw = io.BytesIO()
+        self.assertEqual(pump_pg_basebackup(io.BytesIO(text.encode()), Events(), raw), 2000 * 1024)
+        self.assertEqual(raw.getvalue(), text.encode())
+
+    def test_free_space_and_new_orders(self):
+        rows = [{'k': 'h', 'mounts': {'/data': 1000}}, {'k': 's', 'df': {'/data': 400}}, {'k': 's', 'df': {'/data': 90}},
+                {'k': 's', 'df': {'/data': 120}}]
+        self.assertEqual(analyze.disk_free(rows), {'/data': {'min_free_bytes': 90, 'size_bytes': 1000}})
+        orders = [{'k': 'o', 't': t, 'orders': n} for t, n in ((0, 0), (10, 600), (20, 900), (30, 1500))]
+        load = analyze.workload([], [0, 30], 10, 20, orders)
+        self.assertEqual((load['before_new_orders_min'], load['during_new_orders_min'], load['after_new_orders_min']),
+                         (3600.0, 1800.0, 3600.0))
+
+    def test_sampler_records_free_space(self):
+        import io
+        from bench.monitor import sampler
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            sampler.Sampler(out, interval=0.01, device='none', iface='lo', mounts=[tmp, '/no/such/dir']).run(until=2)
+            lines = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual(list(lines[0]['mounts']), [tmp])
+        self.assertGreater(lines[1]['df'][tmp], 0)
 
     def test_slowdown(self):
         rows = [{'k': 'q', 't': t, 'db': {'tpcc': [c, 0]}} for t, c in ((0, 0), (10, 1000), (20, 1500), (30, 2500))]

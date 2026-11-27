@@ -83,10 +83,16 @@ class Monitor:
                     f'&& break; sleep 0.5; done']
         return '\n'.join(cmd)
 
-    def start_pgpoll(self, lane, conn='host=/tmp user=postgres dbname=postgres'):
+    def start_pgpoll(self, lane, conn='host=/tmp user=postgres dbname=postgres', orders_conn=None):
+        """The PostgreSQL poller; with `orders_conn` (a TPROC-C database) also the new-orders poller, every 5 s."""
         d = self.lane_dir(lane)
-        return (f'mkdir -p {d}\nnohup python3 {CODE}/pgpoll.py --out {d}/pg-source.jsonl --psql {self.psql} '
-                f'--conn {shlex.quote(conn)} > {d}/pgpoll.log 2>&1 < /dev/null &\necho $! > {d}/pgpoll.pid')
+        cmd = (f'mkdir -p {d}\nnohup python3 {CODE}/pgpoll.py --out {d}/pg-source.jsonl --psql {self.psql} '
+               f'--conn {shlex.quote(conn)} > {d}/pgpoll.log 2>&1 < /dev/null &\necho $! > {d}/pgpoll.pid')
+        if orders_conn:
+            cmd += (f'\nnohup python3 {CODE}/pgpoll.py --orders --every 5 --out {d}/orders-source.jsonl '
+                    f'--psql {self.psql} --conn {shlex.quote(orders_conn)} > {d}/orders.log 2>&1 < /dev/null &\n'
+                    f'echo $! > {d}/orders.pid')
+        return cmd
 
     def pyspy(self, role, lane):
         """A prefix for the pgdelta command line: py-spy launches it, so needs no extra rights to read it."""
@@ -103,9 +109,9 @@ class Monitor:
         d = self.lane_dir(lane)
         symbols = 'env DEBUGINFOD_URLS=https://debuginfod.debian.net ' if self.opts['symbols'] else ''
         return f"""D={d}
-for f in sampler pgpoll; do [ -f $D/$f.pid ] && sudo kill -TERM $(cat $D/$f.pid) 2>/dev/null; done
+for f in sampler pgpoll orders; do [ -f $D/$f.pid ] && sudo kill -TERM $(cat $D/$f.pid) 2>/dev/null; done
 for f in perf bpftrace; do [ -f $D/$f.pid ] && sudo kill -INT $(cat $D/$f.pid) 2>/dev/null; done
-for i in $(seq 240); do alive=0; for f in sampler pgpoll perf bpftrace; do  # a zombie (Z) has exited
+for i in $(seq 240); do alive=0; for f in sampler pgpoll orders perf bpftrace; do  # a zombie (Z) has exited
   [ -f $D/$f.pid ] && ps -o stat= -p $(cat $D/$f.pid) 2>/dev/null | grep -qv '^Z' && alive=1; done
   [ $alive = 0 ] && break; sleep 0.5; done
 if [ -f $D/perf-{role}.data ]; then

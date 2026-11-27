@@ -17,7 +17,11 @@ through jsonb so it prints on one line:
   ckpt      pg_stat_checkpointer (17+), else pg_stat_bgwriter's checkpoint counters
   lsn       the current WAL position
 
-Every --slow-every ticks it adds pg_stat_io ("k": "io", 16+), heavier and slower moving. Standard library only.
+Every --slow-every ticks it adds pg_stat_io ("k": "io", 16+), heavier and slower moving.
+
+With --orders (a HammerDB TPROC-C database, given as --conn ... dbname=tpcc), it polls instead the total of every
+district's next order id ("k": "o"): its rise per minute is the workload's new orders per minute, the number
+HammerDB reports and Google's benchmark publishes. Standard library only.
 """
 from __future__ import annotations
 
@@ -50,6 +54,8 @@ CKPT_OLD = ("(SELECT json_build_object('num_timed', checkpoints_timed, 'num_requ
             "'buffers_written', buffers_checkpoint) FROM pg_stat_bgwriter)")
 SLOW = """SELECT json_build_object('k', 'io', 't', extract(epoch FROM clock_timestamp()),
  'io', (SELECT coalesce(json_agg(to_json(i)), '[]') FROM pg_stat_io i))::jsonb::text;"""
+ORDERS = """SELECT json_build_object('k', 'o', 't', extract(epoch FROM clock_timestamp()),
+ 'orders', (SELECT sum(d_next_o_id) FROM district))::jsonb::text;"""
 MARK = '-- pgpoll'
 
 
@@ -70,9 +76,9 @@ class Poller:
     """One psql process fed a query per tick on stdin; each query's one-line answer is read back. The
     answer is a JSON object, so a line that isn't one (a notice, an error) is kept as {"k": "err"}."""
 
-    def __init__(self, psql, conn, out, every=0.5, slow_every=10):
+    def __init__(self, psql, conn, out, every=0.5, slow_every=10, orders=False):
         self.out, self.every, self.slow_every = out, every, max(1, slow_every)
-        self.fast, self.slow = queries(server_version(psql, conn))
+        self.fast, self.slow = (' '.join(ORDERS.split()), None) if orders else queries(server_version(psql, conn))
         self.proc = subprocess.Popen([psql, '-X', '-qAt', '-v', 'ON_ERROR_STOP=0', '-P', 'pager=off', conn],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1)
@@ -116,9 +122,10 @@ def main(argv=None):
     ap.add_argument('--conn', default='host=/tmp user=postgres dbname=postgres')
     ap.add_argument('--every', type=float, default=0.5)
     ap.add_argument('--slow-every', type=int, default=10)
+    ap.add_argument('--orders', action='store_true', help="poll a TPROC-C database's new orders instead")
     a = ap.parse_args(argv)
     with open(a.out, 'a') as out:
-        poller = Poller(a.psql, a.conn, out, a.every, a.slow_every)
+        poller = Poller(a.psql, a.conn, out, a.every, a.slow_every, orders=a.orders)
 
         def stop(*_):
             poller.stopped = True

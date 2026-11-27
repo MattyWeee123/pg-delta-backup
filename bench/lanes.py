@@ -11,15 +11,19 @@ from pgdelta.events import EventLog
 PROGRESS = re.compile(rb'(\d+)/(\d+) kB')
 
 
-def pump_pg_basebackup(stream, events: EventLog) -> int:
+def pump_pg_basebackup(stream, events: EventLog, raw=None) -> int:
     """Read pg_basebackup's --progress output ('done/total kB') from `stream` until it ends, writing
-    progress events. Returns the total bytes it reported."""
+    progress events, and everything it printed to `raw` (a binary file) if given: its error messages come on
+    the same stream. Returns the total bytes it reported."""
     done_kb = total_kb = 0
     buffer = b''
     while True:
         chunk = stream.read1(4096) if hasattr(stream, 'read1') else stream.read(4096)
         if not chunk:
             break
+        if raw is not None:
+            raw.write(chunk)
+            raw.flush()
         buffer += chunk
         for match in PROGRESS.finditer(buffer):
             done_kb, total_kb = int(match.group(1)), int(match.group(2))
@@ -27,6 +31,13 @@ def pump_pg_basebackup(stream, events: EventLog) -> int:
         if events.due():
             events.emit('progress', bytes_sent=done_kb * 1024, total_bytes=total_kb * 1024)
     return total_kb * 1024
+
+
+def error_lines(text: str, n: int = 8) -> str:
+    """The last `n` lines of a copy's output that aren't progress (pg_basebackup redraws its progress line
+    with carriage returns): its error messages."""
+    lines = [x.strip() for x in re.split(r'[\r\n]+', text) if x.strip()]
+    return ' | '.join([x for x in lines if not re.search(r'\d+/\d+ kB \(\d+%\)', x)][-n:])
 
 
 def copy_events(stream, path: Path, method: str) -> dict | None:

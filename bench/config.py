@@ -24,6 +24,14 @@ PRESETS = {
 }
 
 
+def _bytes(setting) -> int:
+    """A PostgreSQL size setting ('64GB', '512MB') in bytes."""
+    found = re.match(r'^(\d+)\s*(kB|MB|GB|TB)?$', str(setting))
+    if not found:
+        return 0
+    return int(found.group(1)) * {'kB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3, 'TB': 1024 ** 4, None: 1}[found.group(2)]
+
+
 @dataclass
 class RunConfig:
     name: str = ''
@@ -37,6 +45,8 @@ class RunConfig:
     machine: str = 'n2-standard-4'              # gcp
     disk_type: str = 'pd-balanced'              # gcp: the data disk at /data
     disk_gb: int = 50                           # gcp
+    spare_disk_type: str = 'pd-standard'        # gcp, hammerdb: the spare disk at /spare (pristine copies only)
+    spare_disk_gb: int = 0                      # gcp, hammerdb: its size (required there; 0 elsewhere)
     region: str = 'us-central1'                 # gcp
     zones: list = field(default_factory=lambda: ['us-central1-a', 'us-central1-b'])  # gcp: source, destination
     ttl_minutes: int = 120                      # gcp: VMs are labelled to expire after this
@@ -87,10 +97,21 @@ class RunConfig:
             raise ValueError("cpu_platform: a CPU platform name like 'Intel Ice Lake'")
         from bench.monitor.session import options
         self.monitor = options(self.monitor)
-        if self.workload == 'hammerdb' and self.disk_gb * 1e9 < 2.3 * self.database_bytes:
-            raise ValueError(f'disk_gb {self.disk_gb} is too small for {self.hammerdb["warehouses"]} warehouses: '
-                             f'S0 and S on the source (B and its fresh copy on the destination) need about '
-                             f'{2.3 * self.database_bytes / 1e9:.0f} GB')
+        if self.spare_disk_type not in ('pd-standard', 'pd-balanced', 'pd-ssd'):
+            raise ValueError('spare_disk_type must be pd-standard, pd-balanced or pd-ssd')
+        if not 0 <= self.spare_disk_gb <= 4000:
+            raise ValueError('spare_disk_gb must be between 0 and 4000')
+        if self.workload == 'hammerdb':
+            # The working disk holds one database and its room to grow: on the source, S plus WAL that waits for
+            # a checkpoint (it grew past 120 GB in the first full-size run) and new rows; on the destination,
+            # the new copy plus the WAL streamed while it runs. The spare disk holds one pristine copy.
+            need_data, need_spare = 1.5 * self.database_bytes, 1.1 * self.database_bytes
+            if self.disk_gb * 1e9 < need_data:
+                raise ValueError(f'disk_gb {self.disk_gb} is too small for {self.hammerdb["warehouses"]} warehouses: '
+                                 f'the database and its room to grow need about {need_data / 1e9:.0f} GB')
+            if self.spare_disk_gb * 1e9 < need_spare:
+                raise ValueError(f'spare_disk_gb {self.spare_disk_gb} is too small: the pristine copy (S0 on the '
+                                 f'source, B on the destination) needs about {need_spare / 1e9:.0f} GB')
         if self.where == 'gcp' and self.workload == 'pgbench' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:
             raise ValueError(f'disk_gb {self.disk_gb} is too small for scale {self.scale}: '
                              f'the source and two copies need about {3 * self.scale * 15e6 / 1e9:.0f} GB')
@@ -99,7 +120,9 @@ class RunConfig:
     @property
     def database_bytes(self) -> int:
         if self.workload == 'hammerdb':
-            return self.hammerdb['warehouses'] * 95_000_000  # Google's guide: 3,200 warehouses, about 300 GB
+            # Measured in the first full-size run: 3,200 warehouses were 333 GB of data (pg_basebackup's total)
+            # and 396 GB with pg_wal at max_wal_size (64 GB).
+            return self.hammerdb['warehouses'] * 105_000_000 + _bytes(self.hammerdb['pg'].get('max_wal_size', '1GB'))
         return self.scale * 15_000_000
 
     def lanes(self) -> list[dict]:
