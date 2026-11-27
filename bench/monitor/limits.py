@@ -49,7 +49,7 @@ def expected(machine, disk_type, disk_gib):
     else:
         notes.append(f'no disk formula on file for {disk_type}')
     net = None
-    if family in NET_PER_VCPU_GBIT and cores:
-        net = min(NET_PER_VCPU_GBIT[family] * cores, NET_MAX_GBIT[family])
+    if family in NET_PER_VCPU_GBIT and cores:  # small VMs still get 10 Gbit/s (n2-standard-4 measured 9.7)
+        net = min(max(NET_PER_VCPU_GBIT[family] * cores, 10), NET_MAX_GBIT[family])
     return {'disk_mib_s': None if mib is None else round(mib), 'disk_iops': None if iops is None else round(iops),
             'net_gbit_s': net, 'notes': notes}

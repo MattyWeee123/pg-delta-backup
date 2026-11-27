@@ -52,7 +52,7 @@ def _frame(line):
     rest = parts[1]
     found = re.match(r'(.*?)(?:\+0x[0-9a-f]+)? \((.*)\)$', rest)
     symbol, dso = (found.group(1), found.group(2)) if found else (rest, '')
-    if symbol in ('[unknown]', ''):
+    if symbol in ('[unknown]', '') or symbol.isdigit():
         symbol = '[' + dso.rsplit('/', 1)[-1] + ']' if dso else '[unknown]'
     return symbol.replace(';', ':')
 

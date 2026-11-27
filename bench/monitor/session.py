@@ -28,7 +28,7 @@ OPTIONS = {'enabled': True,         # everything below; off: only the 0.1 s gaug
            'pagediff': False,       # count the true changed pages after each in-place copy (reads both copies)
            'verify_backup': False,  # time pg_verifybackup after each pg_basebackup copy, separately
            'cloud_metrics': True}   # Google's per-minute disk, CPU and network metrics, after the run
-PERF_HZ, PYSPY_HZ = 49, 99
+PERF_HZ, PYSPY_HZ = 49, 49  # py-spy at 99 Hz cost about a fifth of a vCPU in the smoke test
 # The device behind /data; a bind mount or volume prints as '/dev/vdb1[/path]', so the bracket goes.
 DATA_DEVICE = "$(basename \"$(realpath \"$(findmnt -no SOURCE /data | sed 's/\\[.*//')\")\")"
 OFFCPU_COMMS = ('pg_basebackup', 'python3', 'postgres')

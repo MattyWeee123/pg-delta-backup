@@ -37,10 +37,11 @@ REPO = Path(__file__).resolve().parents[2]
 PAGE = 8192
 
 
-def fio(directory, name, rw, bs, depth, seconds):
+def fio(directory, name, rw, bs, depth, seconds, size_mib=None):
     path = Path(directory) / 'calibrate.fio'
-    # 8 GiB, or a quarter of the free space if that's less (the file outlives the write test for the reads).
-    size = f"{min(8 << 10, shutil.disk_usage(directory).free // 4 >> 20)}M"
+    # 8 GiB, or a quarter of the free space if that's less; reads use only what the write test wrote, since the
+    # rest of the file is holes that read back as zeros without touching the disk.
+    size = f"{size_mib or min(8 << 10, shutil.disk_usage(directory).free // 4 >> 20)}M"
     out = subprocess.run(['fio', f'--name={name}', f'--filename={path}', f'--rw={rw}', f'--bs={bs}',
                           f'--iodepth={depth}', '--ioengine=libaio', '--direct=1', f'--size={size}',
                           f'--runtime={seconds}', '--time_based', '--group_reporting', '--output-format=json'],
@@ -55,9 +56,10 @@ def fio(directory, name, rw, bs, depth, seconds):
 
 def disk(directory, seconds):
     try:
-        result = {'write_seq': fio(directory, 'write', 'write', '1M', 16, seconds),
-                  'read_seq': fio(directory, 'read', 'read', '1M', 16, seconds),
-                  'read_rand_8k': fio(directory, 'randread', 'randread', '8k', 32, max(5, seconds // 2))}
+        write = fio(directory, 'write', 'write', '1M', 16, seconds)
+        written = max(256, int(write['mib_s'] * seconds * 0.9))
+        result = {'write_seq': write, 'read_seq': fio(directory, 'read', 'read', '1M', 16, seconds, written),
+                  'read_rand_8k': fio(directory, 'randread', 'randread', '8k', 32, max(5, seconds // 2), written)}
     finally:
         (Path(directory) / 'calibrate.fio').unlink(missing_ok=True)
     return result

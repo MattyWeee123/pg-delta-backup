@@ -333,7 +333,8 @@ def phases(meta, pg_extra, events, recv):
     return out
 
 
-TOOLS = ('sampler.py', 'pgpoll.py', 'py-spy', 'perf ', 'bpftrace', 'facts.py', 'calibrate.py')
+TOOLS = ('bench/monitor/', 'util_series', 'py-spy', 'perf ', 'bpftrace')  # the profiling and the live gauges
+IDLE = re.compile(r'^(swapper|:0)\\b|cpuidle|pv_native_safe_halt|do_idle')
 SCHEDULER = re.compile(r'^(__schedule|schedule|schedule_\w+|preempt_schedule\w*|io_schedule\w*|__switch_to)$')
 
 
@@ -382,6 +383,11 @@ def lane_report(lane_dir, session):
         if path.stem.startswith('offcpu-'):
             role = path.stem.split('-', 1)[1]
             stacks = offcpu_by_process(stacks, load_jsonl(lane_dir / f'host-{role}.jsonl'))
+        elif path.stem.startswith('oncpu-'):
+            idle = sum(n for s, n in stacks.items() if IDLE.search(s))
+            stacks = Counter({s: n for s, n in stacks.items() if not IDLE.search(s)})
+            if stacks:
+                profiles[path.stem + '-idle'] = {'samples': idle, 'top': []}
         if stacks:
             profiles[path.stem] = {'samples': sum(stacks.values()), 'top': top(stacks, 12)}
             if path.stem.startswith('offcpu-'):

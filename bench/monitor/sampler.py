@@ -36,7 +36,7 @@ import subprocess
 import sys
 import time
 
-MATCH = r'postgres|pg_basebackup|pgdelta|pg_verifybackup|multiprocessing|hammerdb|tclsh|py-spy|perf|bpftrace|monitor/'
+MATCH = r'postgres|pg_basebackup|pgdelta|pg_verifybackup|multiprocessing|hammerdb|tclsh|py-spy|perf|bpftrace|monitor/|util_series'
 MEMINFO = ('MemTotal', 'MemFree', 'MemAvailable', 'Buffers', 'Cached', 'Dirty', 'Writeback', 'Active(file)',
            'Inactive(file)')
 VMSTAT = ('pgpgin', 'pgpgout', 'pgfault', 'pgmajfault', 'pgscan_kswapd', 'pgscan_direct', 'pgsteal_kswapd',
