@@ -340,6 +340,8 @@ def _monitor_session(mon: Monitor, cfg: RunConfig, src: VM, dst: VM, run_dir: Pa
         src.ssh(mon.calibrate_link(dst.ip), timeout=600)
     finally:
         dst.ssh('pkill -x iperf3', check=False)
+    # The language check: pgdelta's whole pipeline between two identical copies in memory, on this CPU.
+    src.ssh(mon.pipeline_check(PGBIN), timeout=900)
     parts = {}
     for vm, role in ((src, 'source'), (dst, 'dest')):
         local = run_dir / f'calibration-{role}.json'
