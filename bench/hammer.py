@@ -62,7 +62,10 @@ DEFAULTS = {
     'pg': {'max_connections': 400, 'shared_buffers': '32GB', 'effective_cache_size': '96GB',
            'max_wal_size': '64GB', 'checkpoint_timeout': '15min'},
     'pgdelta_jobs': 8,
+    'snapshots': None,        # {'s0': name, 'b': name}: start from a saved database instead of building it
+    'save_snapshots': False,  # after the old copy, save the spare disks (S0, B) as snapshots for later runs
 }
+SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
 CONSISTENCY = """SELECT json_build_object(
  'warehouse_ytd', (SELECT count(*) FROM warehouse w WHERE w.w_ytd <> (SELECT sum(d.d_ytd) FROM district d
@@ -97,6 +100,12 @@ def options(given: dict | None) -> dict:
         raise ValueError("hammerdb: checks are 'consistency' and 'amcheck'")
     if any(not re.match(r'^[a-z_]+$', k) or not re.match(r'^[A-Za-z0-9.]+$', str(v)) for k, v in out['pg'].items()):
         raise ValueError('hammerdb: pg settings are name = value, letters, digits and dots')
+    snaps = out['snapshots']
+    if snaps is not None and (not isinstance(snaps, dict) or set(snaps) != {'s0', 'b'}
+                              or not all(isinstance(v, str) and SNAPSHOT.match(v) for v in snaps.values())):
+        raise ValueError("hammerdb: snapshots is {'s0': name, 'b': name}, Google snapshot names")
+    if not isinstance(out['save_snapshots'], bool):
+        raise ValueError('hammerdb: save_snapshots is true or false')
     return out
 
 
@@ -220,6 +229,63 @@ def salvage(vms, run_dir: Path, log=print) -> None:
             except Exception as exc:  # keep going: every piece saved is evidence
                 (out / f'{role}-{name}.txt').write_text(f'not saved: {exc}')
     log(f'failure evidence saved in {out}')
+
+
+# ---- the saved database (snapshots) -----------------------------------------------------------------------------
+
+def snapshot_names(warehouses, tag):
+    return {'s0': f'pgd-hdb{warehouses}-s0-{tag}', 'b': f'pgd-hdb{warehouses}-b-{tag}'}
+
+
+def save_snapshots(cfg, src, dst, run_dir: Path, log=print, gcloud=None) -> dict:
+    """Save the spare disks, S0 on the source and B on the destination, as Google snapshots, so later runs start
+    from them instead of building the database and taking the old copy (`snapshots` option). Both copies are
+    written once and only read afterwards (the disks are mounted noatime), so after a sync each snapshot is a
+    clean copy even while the run goes on. Names, the warehouse count and PostgreSQL's version go in the labels;
+    run_dir/snapshots.json keeps the record."""
+    from bench import gcp
+    gcloud = gcloud or gcp.gcloud
+    h = cfg.hammerdb
+    tag = src.name.split('-')[2] if src.name.count('-') >= 3 else re.sub(r'[^a-z0-9]', '', cfg.name.lower())[-12:]
+    names = snapshot_names(h['warehouses'], tag)
+    for vm in (src, dst):
+        vm.ssh('sync', timeout=1800)
+    size = int(src.ssh(f'du -sb {S0} | cut -f1', timeout=1800).split()[0])
+    labels = f'{gcp.BASE_LABELS},pgd-warehouses={h["warehouses"]},pgd-pg=17,pgd-run={tag}'
+
+    def snap(vm, name, what):
+        log(f'saving {what} as snapshot {name} …')
+        gcloud('compute', 'snapshots', 'create', name, '--source-disk', f'{vm.name}-spare',
+               '--source-disk-zone', vm.zone, '--storage-location', cfg.region, '--labels', labels,
+               '--description', f'pgdelta benchmark: HammerDB {h["warehouses"]} warehouses, {what}', timeout=6 * 3600)
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda args: snap(*args), ((src, names['s0'], 'S0 (the source, PostgreSQL 17)'),
+                                                 (dst, names['b'], 'B (the old copy)'))))
+    record = {**names, 'warehouses': h['warehouses'], 'pg': 17, 'database_bytes': size, 'run': cfg.name,
+              'created': time.time(), 'spare_disk_gb': cfg.spare_disk_gb, 'region': cfg.region}
+    write_json(run_dir / 'snapshots.json', record)
+    log(f"snapshots saved: {names['s0']}, {names['b']}")
+    return record
+
+
+def check_snapshots(cfg, gcloud=None) -> None:
+    """Before creating VMs: each snapshot exists, is ready, holds this many warehouses and fits the spare disk."""
+    from bench import gcp
+    gcloud = gcloud or gcp.gcloud
+    h = cfg.hammerdb
+    for role, name in h['snapshots'].items():
+        out = gcloud('compute', 'snapshots', 'describe', name, '--format=json(status,labels,diskSizeGb)', check=False)
+        if out.returncode:
+            raise RuntimeError(f'snapshot {name} ({role}) not found: {out.stderr.strip()[-200:]}')
+        info = json.loads(out.stdout)
+        if info.get('status') != 'READY':
+            raise RuntimeError(f"snapshot {name} is {info.get('status')}, not ready")
+        if str((info.get('labels') or {}).get('pgd-warehouses')) != str(h['warehouses']):
+            raise RuntimeError(f"snapshot {name} holds {(info.get('labels') or {}).get('pgd-warehouses')} warehouses, "
+                               f"the config asks for {h['warehouses']}")
+        if int(info.get('diskSizeGb', 0)) > cfg.spare_disk_gb:
+            raise RuntimeError(f"snapshot {name} came from a {info['diskSizeGb']} GB disk: spare_disk_gb must be at least that")
 
 
 def session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, steps=None,
