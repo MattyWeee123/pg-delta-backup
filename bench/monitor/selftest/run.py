@@ -3,6 +3,7 @@
     python -m bench.monitor.selftest.run [--warehouses 4] [--keep]
     python -m bench.monitor.selftest.run --hammer [--case failover|upgrade]   (the HammerDB run, bench/hammer.py)
     python -m bench.monitor.selftest.run --hammer --fail walsender|watchdog   (a copy made to fail: is the evidence kept?)
+    python -m bench.monitor.selftest.run --hammer --snapshot [--change 0.05]  (a snapshot run: hammer.snap_session)
 
 Builds the image (bench/monitor/selftest/Dockerfile), starts a source and a destination container on one Docker
 network, each with its own /data volume, and drives them with bench/gcp.py's functions through a `docker exec`
@@ -22,7 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from bench import config, gcp
+from bench import config, cost, gcp
 from bench.monitor import analyze
 from bench.monitor.session import Monitor
 
@@ -92,6 +93,11 @@ def main(argv=None):
     ap.add_argument('--fail', choices=('walsender', 'watchdog'),
                     help="make the pg_basebackup copy fail (its server connection cut, or the free-space watchdog's "
                          "floor raised) and check that the evidence is kept")
+    ap.add_argument('--snapshot', action='store_true',
+                    help='with --hammer: a snapshot run (one saved database on both sides, the link capped)')
+    ap.add_argument('--change', type=float, default=0.05, help='the snapshot run\'s change target (share of pages)')
+    ap.add_argument('--link', default='1gbit', help="the snapshot run's cap between the containers")
+    ap.add_argument('--vus', type=int, default=1, help="the snapshot run's HammerDB users")
     a = ap.parse_args(argv)
     log = lambda m: print(time.strftime('%H:%M:%S'), m, flush=True)
     run_dir = a.out or Path(tempfile.mkdtemp(prefix='pgdmon-'))
@@ -219,6 +225,8 @@ def hammer_session(a, src, dst, run_dir, log):
     started = time.time()
     if a.fail:
         return hammer_failure(a, cfg, src, dst, driver, mon, run_dir, log)
+    if a.snapshot:
+        return hammer_snapshot(a, src, dst, driver, run_dir, log)
     facts = hammer.session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'session took {time.time() - started:.0f} s; analysis …')
     gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
@@ -230,6 +238,68 @@ def hammer_session(a, src, dst, run_dir, log):
                           'phases': [(p['phase'], p['seconds']) for p in lane['phases']],
                           'pagediff': (lane.get('pagediff') or {}).get('changed_share')}))
     return 0
+
+
+def hammer_snapshot(a, src, dst, driver, run_dir, log):
+    """bench/hammer.py's snapshot run at a laptop size: the database built once on the source (as
+    bench/hammer_build.py does) and copied to the destination's /data, as both cloud disks start from one
+    snapshot; then hammer.snap_session with the link between them capped (1 Gbit/s by default)."""
+    from bench import hammer
+    pg = {'shared_buffers': '256MB', 'effective_cache_size': '1GB', 'max_wal_size': '1GB', 'max_connections': 100}
+    cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'machine': 'n2-standard-4', 'disk_gb': 10,
+                       'link': a.link, 'methods': ['pg_basebackup', 'pgdelta-inplace'],
+                       'monitor': {'cloud_metrics': False},
+                       'hammerdb': {'snapshot': 'pgd-selftest', 'warehouses': a.warehouses, 'build_vus': 4, 'vus': a.vus,
+                                    'gap_minutes': 1.0, 'before_minutes': 0.5, 'after_minutes': 0.5,
+                                    'change_target': a.change, 'meter_minutes': 0.25, 'warmup_max_minutes': 10.0,
+                                    'wal_link_max': 0.9, 'checks': ['consistency', 'amcheck'], 'pgdelta_jobs': 2,
+                                    'pg': pg}})
+    h, PG = cfg.hammerdb, hammer.PG17
+    cap = cost.link_mbps(a.link) * 8  # Mbit/s
+    settings = '\\n'.join(f'{k} = {v}' for k, v in h['pg'].items())
+    log(f"the saved database: {a.warehouses} warehouses, vacuumed and frozen, stopped cleanly …")
+    src.ssh(f"""set -e
+{PG}/initdb -D /data/S -U postgres --data-checksums -A trust -E UTF8 --locale=C.UTF-8 > /dev/null
+printf "listen_addresses = '*'\\n{settings}\\n" >> /data/S/postgresql.conf
+printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
+    hammer._start(src, PG, '/data/S')
+    src.ssh(f"{hammer._psql(PG)} -c \"ALTER USER postgres PASSWORD '{hammer.PASSWORD}'\"")
+    driver.start('pgd-build', 'build_schema.tcl', {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': hammer.PASSWORD,
+                                                   'TPCC_WAREHOUSES': a.warehouses, 'TPCC_BUILD_VU': 4}, h['image'])
+    out = driver.wait('pgd-build', timeout=3600)
+    driver.stop('pgd-build')
+    if 'SCHEMA BUILD COMPLETED' not in out:
+        raise RuntimeError(f'the HammerDB build did not complete: {out[-600:]}')
+    src.ssh(f'{hammer._psql(PG, db="tpcc")} -c "VACUUM (FREEZE, ANALYZE)" && {hammer._psql(PG)} -c CHECKPOINT')
+    hammer._stop(src, PG, '/data/S')
+    subprocess.run(f'docker exec -u bench {src.name} tar -C /data -cf - S | docker exec -i -u bench {dst.name} '
+                   f'tar -C /data -xf -', shell=True, check=True)
+    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
+    started = time.time()
+    facts = hammer.snap_session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
+    log(f'snapshot session took {time.time() - started:.0f} s; analysis …')
+    gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
+    warm = facts['lanes']['pgdelta-inplace']['timing']['warmup']
+    inplace = facts['lanes']['pgdelta-inplace']
+    sent_share = inplace['pages_sent'] / (inplace['pages_sent'] + inplace['pages_reused'])
+    print(json.dumps({'link_mbit_s': facts['link_mbit_s'], 'preread': facts['preread'],
+                      'warmup': {k: warm[k] for k in ('reason', 'copy_s', 'predicted_share', 'checkpoint_free_s')},
+                      'readings': warm['readings'], 'pages_sent_share': round(sent_share, 4)}))
+    lanes = {lane['lane']: lane for lane in json.loads((run_dir / 'profile.json').read_text())['lanes']}
+    for lane_id, lane in lanes.items():
+        print(json.dumps({'lane': lane_id, 'elapsed_s': lane['elapsed_s'], 'check': lane['check'],
+                          'workload': lane['workload'], 'phases': [(p['phase'], p['seconds']) for p in lane['phases']]}))
+    checks = {
+        f'link capped near {a.link} both ways': all(0.75 * cap < v < 1.05 * cap for v in facts['link_mbit_s'].values()),
+        'both copies pass their checks': all(facts['lanes'][k]['check'].get('ok') for k in facts['lanes']),
+        'the meter read the WAL summaries': len(warm['readings']) >= 1 and warm['readings'][-1]['share'] > 0,
+        'pgdelta sent part of the copy, not all': 0 < sent_share < 1,
+        'the slowdown has a baseline': all((lanes[k]['workload'] or {}).get('before_commits_s') for k in lanes),
+        'the old copy was used up in order': list(facts['lanes']) == ['pgdelta-inplace', 'pg_basebackup'],
+    }
+    for name, ok in checks.items():
+        log(f"  {'ok  ' if ok else 'FAIL'} {name}")
+    return 0 if all(checks.values()) else 1
 
 
 def hammer_failure(a, cfg, src, dst, driver, mon, run_dir, log):

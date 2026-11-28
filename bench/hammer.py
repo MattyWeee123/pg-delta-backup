@@ -27,6 +27,17 @@ The design (agreed November 27, 2026; bench/monitor for the profiling):
     (warehouse and district year-to-date totals; next order ids against the orders and new-order tables; order
     line counts), and optionally pg_amcheck.
 
+Snapshot runs (DEFAULTS['snapshot'], agreed November 27-28, 2026; snap_session):
+  - The database was built once and saved (bench/hammer_build.py). Both database VMs' disks are created from
+    that one snapshot, so the destination's old copy and the source start identical, stopped cleanly. No spare
+    disks and no resets: the lanes run one after the other on the same VMs, pgdelta in place first.
+  - The link between the two database VMs is capped (RunConfig.link, e.g. 1gbit; infra/gcp/throttle.sh with
+    PEER, so only their traffic is shaped, in both directions) and measured with iperf3.
+  - The change: HammerDB runs until `change_target` of the source's pages have changed since the snapshot,
+    counted from PostgreSQL 17's WAL summaries (warm_up). pgdelta's own count of pages sent confirms it.
+  - pg_basebackup copies everything, so its time doesn't depend on the change: it runs after gap_minutes of
+    load, once pgdelta's copy has been checked and deleted.
+
 `hammerdb` options (RunConfig.hammerdb): see DEFAULTS.
 """
 from __future__ import annotations
@@ -64,6 +75,13 @@ DEFAULTS = {
     'pgdelta_jobs': 8,
     'snapshots': None,        # {'s0': name, 'b': name}: start from a saved database instead of building it
     'save_snapshots': False,  # after the old copy, save the spare disks (S0, B) as snapshots for later runs
+    'snapshot': None,         # a saved database (bench/hammer_build.py): both database disks start from it
+    'change_target': 0.10,    # snapshot runs: pgdelta starts when this share of the source's pages has changed
+    'meter_minutes': 2.0,     # how often the change meter forces a checkpoint and reads the WAL summaries
+    'warmup_max_minutes': 120.0,  # the meter gives up after this long: the copy starts, the share is recorded
+    'preread': True,          # snapshot runs: read both copies once first (the destination's cache then dropped)
+    'wal_link_max': 0.5,      # snapshot runs: stop a lane before its copy if the load writes WAL faster than this
+                              # share of the measured link (each copy must also ship the WAL written meanwhile)
 }
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
@@ -106,6 +124,24 @@ def options(given: dict | None) -> dict:
         raise ValueError("hammerdb: snapshots is {'s0': name, 'b': name}, Google snapshot names")
     if not isinstance(out['save_snapshots'], bool):
         raise ValueError('hammerdb: save_snapshots is true or false')
+    if out['snapshot'] is not None:
+        if not isinstance(out['snapshot'], str) or not SNAPSHOT.match(out['snapshot']):
+            raise ValueError('hammerdb: snapshot is a Google snapshot name')
+        if snaps is not None or out['save_snapshots']:
+            raise ValueError('hammerdb: snapshot (one saved database) replaces snapshots and save_snapshots')
+        if out['case'] == 'upgrade':
+            raise ValueError('hammerdb: a snapshot run has no upgrade case (the old copy and the source match)')
+    if not isinstance(out['change_target'], (int, float)) or not 0 < out['change_target'] < 1:
+        raise ValueError('hammerdb: change_target is a share of pages between 0 and 1')
+    for key in ('meter_minutes', 'warmup_max_minutes'):
+        if not isinstance(out[key], (int, float)) or out[key] <= 0:
+            raise ValueError(f'hammerdb: {key} must be more than zero minutes')
+    if out['warmup_max_minutes'] < out['meter_minutes']:
+        raise ValueError('hammerdb: warmup_max_minutes must be at least meter_minutes')
+    if not isinstance(out['preread'], bool):
+        raise ValueError('hammerdb: preread is true or false')
+    if not isinstance(out['wal_link_max'], (int, float)) or not 0 < out['wal_link_max'] <= 1:
+        raise ValueError('hammerdb: wal_link_max is a share of the link between 0 and 1')
     return out
 
 
@@ -395,7 +431,7 @@ def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
     for vm in (src, dst):
         vm.ssh('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null')
     _start(src, src_bin, '/data/S')
-    gap, before, after = (60 * h[k] for k in ('gap_minutes', 'before_minutes', 'after_minutes'))
+    gap, before = (60 * h[k] for k in ('gap_minutes', 'before_minutes'))
     env = {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': PASSWORD, 'TPCC_VU': h['vus'],
            'TPCC_RAMPUP': int(h['gap_minutes']), 'TPCC_DURATION': 600}
     name = f'pgd-load-{lane_id}'
@@ -409,13 +445,22 @@ def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
     marks['window_start'] = time.time()
     time.sleep(max(0.0, marks['load_start'] + gap - time.time()))
     marks['copy_start'] = time.time()
+    return _copy_phase(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log, name, marks, timing, target,
+                       path, stop_source=True, pagediff=True)
+
+
+def _copy_phase(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log, name, marks, timing, target, path,
+                stop_source, pagediff):
+    """From marks['copy_start'] on, for both kinds of run: the copy under the free-space watchdog, the `after`
+    window, HammerDB stopped, the profiling fetched, the copy checked and deleted, the lane's meta.json."""
+    lane_id, method = lane['id'], lane['method']
     try:
         with Watchdog([src, dst], lambda: _kill_copy(src, dst)) as dog:
             try:
                 if method == 'pg_basebackup':
                     times, result = gcp._lane_pg_basebackup(src, dst, path, lane_id, pgbin=src_bin)
                 else:
-                    times, result = _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin)
+                    times, result = _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=target)
             except Exception as exc:
                 if dog.reason:
                     raise RuntimeError(f'the copy was stopped by the free-space watchdog: {dog.reason}') from exc
@@ -424,7 +469,7 @@ def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
         _lane_failed(cfg, src, dst, driver, name, lane, path, run_dir, mon, marks)
         raise
     timing['min_free_bytes'] = dict(dog.lowest)
-    time.sleep(after)
+    time.sleep(60 * h['after_minutes'])
     marks['window_end'] = time.time()
     load_log = driver.logs(name)
     driver.stop(name)
@@ -433,8 +478,9 @@ def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
     lane_dir = run_dir / 'lanes' / lane_id
     lane_dir.mkdir(parents=True, exist_ok=True)
     (lane_dir / 'hammerdb.log').write_text(load_log)
-    _stop(src, src_bin, '/data/S')
-    if mon.on and method == 'pgdelta-inplace' and mon.opts['pagediff']:  # before starting it changes pages
+    if stop_source:
+        _stop(src, src_bin, '/data/S')
+    if pagediff and mon.on and method == 'pgdelta-inplace' and mon.opts['pagediff']:  # before starting it changes pages
         dst.ssh(f'python3 ~/pgd/bench/monitor/pagediff.py --old {B} --new {target} --out /data/pagediff.json '
                 f'> /dev/null', timeout=24 * 3600)
         dst.scp_from('/data/pagediff.json', lane_dir / 'pagediff.json')
@@ -448,7 +494,10 @@ def _lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log):
                 check=result['check'])
     write_json(meta_path, meta)
     ok = result['check'].get('ok')
-    log(f"  copy {result['elapsed']:.1f} s; check {'passed' if ok else 'FAILED'}; reset {timing['reset']:.0f} s, "
+    reset = f"reset {timing['reset']:.0f} s, " if 'reset' in timing else ''
+    sent = (f"; {result['pages_sent']:,} pages sent of {result['pages_sent'] + result['pages_reused']:,}"
+            if result.get('pages_sent') is not None and result.get('pages_reused') is not None else '')
+    log(f"  copy {result['elapsed']:.1f} s{sent}; check {'passed' if ok else 'FAILED'}; {reset}"
         f"check {timing['check']:.0f} s")
     return {**result, **times, 'timing': timing}
 
@@ -483,12 +532,13 @@ def _lane_failed(cfg, src, dst, driver, name, lane, path, run_dir, mon, marks):
                                         'window': [marks['window_start'], failed_at]})
 
 
-def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin):
-    """pgdelta reading the running server (live mode), timed on the source VM like every lane."""
+def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
+    """pgdelta reading the running server (live mode), timed on the source VM like every lane. `target`: where
+    the copy goes (in place: the old copy itself); by default /data/Bw (in place) or /data/O (a new copy)."""
     from bench.lanes import copy_events
     lane_id, method = lane['id'], lane['method']
     inplace = method == 'pgdelta-inplace'
-    target = '/data/Bw' if inplace else '/data/O'
+    target = target or ('/data/Bw' if inplace else '/data/O')
     upgrade = h['case'] == 'upgrade'
     basis_control = f'{PG17}/pg_controldata'
     receive = [f'--basis {target if inplace else B}', '' if inplace else f'--output {target}',
@@ -562,7 +612,253 @@ def check_copy(vm, target, checks, pgbin):
     return result
 
 
+# ---- snapshot runs ---------------------------------------------------------------------------------------------
+
+def cap_link(vm, peer_ip, link):
+    """Cap `vm`'s traffic to `peer_ip` at `link` (e.g. 1gbit). Run on both VMs, each naming the other, so both
+    directions are capped; HammerDB's traffic to and from the source isn't shaped."""
+    return vm.ssh(f'sudo PEER={peer_ip} bash ~/pgd/infra/gcp/throttle.sh {link}')
+
+
+def measure_link(src, dst, seconds=5):
+    """iperf3 between the database VMs, one connection each way (as each copy uses), in Mbit/s."""
+    dst.ssh('pkill -x iperf3; iperf3 -s -D > /dev/null 2>&1; sleep 0.5', check=False)
+    try:
+        out = {}
+        for key, flag in (('to_dest', ''), ('from_dest', ' -R')):
+            report = json.loads(src.ssh(f'iperf3 -c {dst.ip} -t {seconds} -J{flag}', timeout=120))
+            out[key] = round(report['end']['sum_received']['bits_per_second'] / 1e6, 1)
+        return out
+    finally:
+        dst.ssh('pkill -x iperf3', check=False)
+
+
+# Pages changed since the server started from the snapshot (summarize_wal was off until then, so every summary
+# is from this run): distinct blocks in PostgreSQL 17's WAL summaries over all blocks; and the WAL written.
+CHANGED = ("SELECT (SELECT count(*) FROM (SELECT DISTINCT c.reltablespace, c.reldatabase, c.relfilenode, "
+           "c.relforknumber, c.relblocknumber FROM pg_available_wal_summaries() s, "
+           "pg_wal_summary_contents(s.tli, s.start_lsn, s.end_lsn) c WHERE NOT c.is_limit_block) x), "
+           "(SELECT sum(pg_database_size(oid)) FROM pg_database) / 8192, "
+           "pg_wal_lsn_diff(pg_current_wal_lsn(), '{start}')")
+
+
+def _measure_change(src, pgbin, start_lsn, wait=120):
+    """A forced checkpoint, so the WAL summarizer writes a summary up to it (summaries end only at checkpoints),
+    then (share of pages changed, WAL bytes written) since `start_lsn`."""
+    psql = _psql(pgbin)
+    redo = src.ssh(f'{psql} -c CHECKPOINT -c "SELECT redo_lsn FROM pg_control_checkpoint()"').split()[-1]
+    for _ in range(wait):
+        state = src.ssh(f"{psql} -c \"SELECT summarized_lsn >= '{redo}' FROM pg_get_wal_summarizer_state()\"")
+        if state.strip() == 't':
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError(f'the WAL summarizer did not reach {redo} within {wait} s (is summarize_wal on?)')
+    row = src.ssh(f'{psql} -c "SET work_mem = \'2GB\'" -c "{CHANGED.format(start=start_lsn)}"').split()[-1]
+    changed, total, wal = (float(x) for x in row.split('|'))
+    return changed / total, int(wal)
+
+
+def warm_up(measure, h, log=print, on_baseline=lambda: None, clock=time.time, sleep=time.sleep) -> dict:
+    """HammerDB is running on a source that matched the old copy when it started. Every meter_minutes,
+    `measure()` (a forced checkpoint, then the WAL summaries) gives (share of pages changed, WAL bytes). Once the
+    copy is predicted within before_minutes + meter_minutes, the meter stops (no more forced checkpoints):
+    `on_baseline()` is called before_minutes ahead of the copy, and the copy starts at the predicted crossing, a
+    straight line through the last two readings (the true curve bends down as busy pages repeat, so this starts
+    a little early rather than late). A reading already past the target starts the copy at once. Returns when
+    the copy should start, with every reading and why it stopped."""
+    target, every, before = h['change_target'], 60 * h['meter_minutes'], 60 * h['before_minutes']
+    start = clock()
+    deadline = start + 60 * h['warmup_max_minutes']
+    last = (start, 0.0)
+    readings = []
+
+    def done(reason, go, share):
+        wait = go - clock()
+        if wait > before:
+            sleep(wait - before)
+        on_baseline()
+        sleep(max(0.0, go - clock()))
+        now = clock()
+        return {'reason': reason, 'target': target, 'readings': readings, 'copy_s': round(now - start, 1),
+                'predicted_share': round(share, 5),
+                'checkpoint_free_s': round(now - (start + readings[-1]['s']), 1) if readings else None}
+
+    next_reading = start + every
+    while True:
+        sleep(max(0.0, next_reading - clock()))
+        t = clock()
+        next_reading = t + every
+        share, wal = measure()
+        readings.append({'s': round(t - start, 1), 'share': round(share, 5), 'wal_bytes': wal,
+                         'measure_s': round(clock() - t, 1)})
+        log(f'  {share:.1%} of pages changed after {(t - start) / 60:.1f} min of load; WAL {wal / 1e9:.1f} GB')
+        if share >= target:
+            return done('reached', clock(), share)
+        slope = (share - last[1]) / (t - last[0]) if t > last[0] else 0.0
+        last = (t, share)
+        if slope > 0:
+            cross = t + (target - share) / slope
+            if cross - clock() <= before + every:
+                return done('predicted', max(cross, clock()), share + slope * (max(cross, clock()) - t))
+        if next_reading > deadline:
+            return done('gave up', clock(), share)
+
+
+def _wal_guard(src, lsn0, t0, link_mbit_s, h, log, enforce=True):
+    """The load's WAL rate since `lsn0` (at `t0`), in MB/s. pg_basebackup streams the WAL written while it runs
+    over the same link, so with WAL near the link's rate it can't finish (and the source keeps that WAL until
+    it does): with `enforce`, stop the lane before its copy above wal_link_max of the measured link. pgdelta
+    ships its WAL after the pages, so it always finishes; and during the meter's warm-up the forced checkpoints
+    add full-page images (an overestimate), so its lane only reports the rate."""
+    wal = float(src.ssh(f"{_psql(PG17)} -c \"SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{lsn0}')\"").strip())
+    rate = wal / max(time.time() - t0, 1.0) / 1e6
+    link = min(link_mbit_s.values()) / 8 if link_mbit_s else None
+    log(f'  the load writes WAL at {rate:.0f} MB/s' + (f'; the link carries {link:.0f} MB/s' if link else ''))
+    if enforce and link and rate > h['wal_link_max'] * link:
+        raise RuntimeError(f"the load writes WAL at {rate:.0f} MB/s, over {h['wal_link_max']:.0%} of the link's "
+                           f"{link:.0f} MB/s: a copy would mostly wait on the WAL (or never finish). Lower vus.")
+    return round(rate, 1)
+
+
+# Read a copy once, as both copies do, and say how fast: bytes, start, end. A disk created from a snapshot may
+# be slower until its blocks are first read; this takes that out of the copies' times.
+PREREAD = ("set -e; B=$(find /data/S -path /data/S/pg_wal -prune -o -type f -printf '%s\\n' | awk '{s+=$1} END {print s}'); "
+           "S=$(date +%s.%N); find /data/S -path /data/S/pg_wal -prune -o -type f -print0 | "
+           "xargs -0 -n 64 -P 8 cat > /dev/null; E=$(date +%s.%N); echo $B $S $E")
+
+
+def snap_session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, steps=None,
+                 mon: Monitor | None = None, gcp=None, trusted=None, facts: dict | None = None) -> dict:
+    """A snapshot run (h['snapshot']; see the module's docstring) once the VMs exist with PostgreSQL installed and
+    both data disks restored from the snapshot (/data/S, stopped cleanly). The lanes run in this order: pgdelta
+    in place (on the restored copy itself) once the change target is reached, then pg_basebackup. The source
+    keeps running between them and isn't reset (there is no second pristine copy)."""
+    from bench import gcp as gcp_module
+    gcp = gcp or gcp_module
+    step = steps.step if steps else no_steps
+    h = cfg.hammerdb
+    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    facts = facts if facts is not None else {}
+    facts.update({'case': h['case'], 'hammerdb': {k: v for k, v in h.items() if k != 'pg'}, 'pg': h['pg'],
+                  'lanes': {}, 'link': cfg.link})
+    lane_ends = facts.setdefault('lane_ends', [])
+    try:
+        _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, trusted, facts, lane_ends)
+    except Exception:
+        salvage({'source': src, 'dest': dst}, run_dir, log)
+        raise
+    return facts
+
+
+def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, trusted, facts, lane_ends):
+    with step('prepare'):
+        if cfg.link != 'full':
+            log(f'capping the link between the database VMs at {cfg.link} …')
+            for vm, peer in ((src, dst.ip), (dst, src.ip)):
+                cap_link(vm, peer, cfg.link)
+        facts['link_mbit_s'] = measure_link(src, dst)
+        log(f"  iperf3, one connection: {facts['link_mbit_s']['to_dest']:.0f} Mbit/s to the destination, "
+            f"{facts['link_mbit_s']['from_dest']:.0f} back")
+        hba = ''.join(f'host all all {a} trust\\nhost replication all {a} trust\\n'
+                      for a in (trusted or [f'{dst.ip}/32']))
+        src.ssh(f"printf '{hba}' >> /data/S/pg_hba.conf && printf 'summarize_wal = on\\n' >> /data/S/postgresql.conf")
+        facts['database_bytes'] = int(src.ssh('du -sb --exclude=pg_wal /data/S | cut -f1').split()[0])
+    if mon.on:
+        log('profiling: tools and ceilings …')
+        with step('calibrate'):
+            gcp._monitor_session(mon, cfg, src, dst, run_dir)
+    if h['preread']:
+        log('reading both copies once …')
+        with step('preread'):
+            with ThreadPoolExecutor(2) as pool:
+                outs = list(pool.map(lambda vm: vm.ssh(PREREAD, timeout=24 * 3600).split(), (src, dst)))
+            facts['preread'] = {role: {'bytes': int(o[0]), 's': round(float(o[2]) - float(o[1]), 1)}
+                                for role, o in zip(('source', 'dest'), outs)}
+            dst.ssh('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null')  # its copy is read from disk
+            log('  ' + '; '.join(f"{role} {v['bytes'] / 1e9:.1f} GB in {v['s']:.0f} s "
+                                 f"({v['bytes'] / max(v['s'], 0.1) / 1e6:.0f} MB/s)" for role, v in facts['preread'].items()))
+    _start(src, PG17, '/data/S')
+    start_lsn = src.ssh(f'{_psql(PG17)} -c "SELECT redo_lsn FROM pg_control_checkpoint()"').strip()
+    facts['start_lsn'] = start_lsn
+    try:
+        for lane in sorted(cfg.lanes(), key=lambda lane: lane['method'] != 'pgdelta-inplace'):
+            with step('lane:' + lane['id']):
+                log(f"lane {lane['id']} …")
+                try:
+                    result = _snap_lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, log, start_lsn,
+                                        facts['link_mbit_s'])
+                except Exception:
+                    lane_ends.append(time.time())
+                    raise
+                facts['lanes'][lane['id']] = result
+                lane_ends.append(result['t1'])
+    finally:
+        _stop(src, PG17, '/data/S', check=False)
+
+
+def _snap_lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, log, start_lsn, link_mbit_s):
+    lane_id, method = lane['id'], lane['method']
+    inplace = method == 'pgdelta-inplace'
+    path = run_dir / f'events-{lane_id}.jsonl'
+    timing, marks, profiling = {}, {}, []
+    target = '/data/S' if inplace else '/data/full'
+    if not inplace:  # pg_basebackup rebuilds: the old copy (pgdelta's, already checked) goes first
+        dst.ssh('rm -rf /data/S /data/full')
+
+    def baseline():  # the profilers, from before_minutes ahead of the copy (the sampler runs from the start)
+        if mon.on and not profiling:
+            for vm, role in ((src, 'source'), (dst, 'dest')):
+                vm.ssh(mon.start_profilers(role, lane_id))
+            profiling.append(time.time())
+
+    if mon.on:
+        for vm, role, peer in ((src, 'source', dst.ip), (dst, 'dest', src.ip)):
+            vm.ssh(mon.start(role, lane_id, peers=[peer], profilers=False))
+        src.ssh(mon.start_pgpoll(lane_id, orders_conn='host=/tmp user=postgres dbname=tpcc'))
+    lsn0 = src.ssh(f'{_psql(PG17)} -c "SELECT pg_current_wal_lsn()"').strip()
+    name = f'pgd-load-{lane_id}'
+    driver.start(name, 'run_timed.tcl', {'PGBENCH_HOST': src.ip, 'PGBENCH_PASS': PASSWORD, 'TPCC_VU': h['vus'],
+                                         'TPCC_RAMPUP': 1, 'TPCC_DURATION': 600}, h['image'])
+    marks['load_start'] = time.time()
+    try:
+        if inplace:
+            timing['warmup'] = warm_up(lambda: _measure_change(src, PG17, start_lsn), h, log, on_baseline=baseline)
+            w = timing['warmup']
+            log(f"  copy starts after {w['copy_s'] / 60:.1f} min of load ({w['reason']}; about "
+                f"{w['predicted_share']:.1%} changed by then)")
+        else:
+            gap, before = 60 * h['gap_minutes'], 60 * h['before_minutes']
+            time.sleep(max(0.0, gap - before))
+            baseline()
+            time.sleep(max(0.0, marks['load_start'] + gap - time.time()))
+        timing['wal_mb_s'] = _wal_guard(src, lsn0, marks['load_start'], link_mbit_s, h, log, enforce=not inplace)
+    except Exception:
+        marks['copy_start'] = marks['window_start'] = time.time()
+        _lane_failed(cfg, src, dst, driver, name, lane, path, run_dir, mon, marks)
+        raise
+    marks['copy_start'] = time.time()
+    marks['window_start'] = max(marks['load_start'], marks['copy_start'] - 60 * h['before_minutes'])
+    return _copy_phase(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, PG17, log, name, marks, timing, target,
+                       path, stop_source=False, pagediff=False)
+
+
 # ---- the cloud run --------------------------------------------------------------------------------------------
+
+def check_snapshot(name, cfg, gcloud) -> dict:
+    """The saved database must be ready, fit the data disk and hold the configured number of warehouses."""
+    info = json.loads(gcloud('compute', 'snapshots', 'describe', name, '--format=json').stdout)
+    if info.get('status') != 'READY':
+        raise RuntimeError(f"snapshot {name} is {info.get('status')}, not READY")
+    if int(info['diskSizeGb']) > cfg.disk_gb:
+        raise ValueError(f"snapshot {name} is of a {info['diskSizeGb']} GB disk: disk_gb must be at least that")
+    warehouses = (info.get('labels') or {}).get('pgd-warehouses')
+    if warehouses is None or int(warehouses) != cfg.hammerdb['warehouses']:
+        raise ValueError(f"snapshot {name} holds {warehouses} warehouses; the config says "
+                         f"{cfg.hammerdb['warehouses']}")
+    return {'name': name, 'disk_gb': int(info['diskSizeGb']), 'warehouses': int(warehouses),
+            'storage_bytes': int(info.get('storageBytes', 0))}
+
 
 def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None) -> dict:
     """Create the three VMs, install, run the session, always delete them, then the analysis."""
@@ -579,11 +875,15 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
     mon = Monitor(cfg.monitor, psql=f'{PG17}/psql')
     facts = {}
 
+    snap = h['snapshot']
+
     def create(vm, machine, data_disk):
+        source = f',source-snapshot={snap}' if snap else ''
         disk = ([f'--create-disk=name={vm.name}-data,size={cfg.disk_gb},type={cfg.disk_type},device-name=data,'
-                 'auto-delete=yes',
-                 f'--create-disk=name={vm.name}-spare,size={cfg.spare_disk_gb},type={cfg.spare_disk_type},'
-                 'device-name=spare,auto-delete=yes'] if data_disk else [])
+                 f'auto-delete=yes{source}'] if data_disk else [])
+        if data_disk and not snap:
+            disk.append(f'--create-disk=name={vm.name}-spare,size={cfg.spare_disk_gb},type={cfg.spare_disk_type},'
+                        'device-name=spare,auto-delete=yes')
         out = gcp.gcloud('compute', 'instances', 'create', vm.name, '--zone', vm.zone, '--machine-type', machine,
                          '--image-family', gcp.IMAGE[0], '--image-project', gcp.IMAGE[1],
                          '--boot-disk-size', f'{cost.BOOT_GB if data_disk else 50}GB', '--boot-disk-type', 'pd-balanced',
@@ -594,6 +894,8 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
         vm.ip = json.loads(out.stdout)[0]['networkInterfaces'][0]['networkIP']
 
     try:
+        if snap:
+            facts['snapshot'] = check_snapshot(snap, cfg, gcp.gcloud)
         log(f'creating {src.name}, {dst.name} ({cfg.machine}) and {drv.name} ({h["driver_machine"]}) …')
         with step('vms'):
             with ThreadPoolExecutor(3) as pool:
@@ -627,8 +929,8 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
             facts['image_digest'] = drv.ssh(f"sudo docker image inspect {h['image']} --format '{{{{index .RepoDigests 0}}}}'",
                                             check=False).strip()
         driver = Driver(drv.ssh, '$HOME/pgd/benchmarks/workloads/hammerdb')
-        session(cfg, src, dst, driver, run_dir, log, steps, mon, gcp, trusted=[f'{dst.ip}/32', f'{drv.ip}/32'],
-                facts=facts)
+        (snap_session if snap else session)(cfg, src, dst, driver, run_dir, log, steps, mon, gcp,
+                                            trusted=[f'{dst.ip}/32', f'{drv.ip}/32'], facts=facts)
         facts['vms'] = {'source': src.name, 'destination': dst.name, 'driver': drv.name, 'zones': cfg.zones}
         return facts
     finally:

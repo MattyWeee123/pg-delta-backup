@@ -63,13 +63,22 @@ class Monitor:
 
     # ---- per lane -------------------------------------------------------------------------------------------
 
-    def start(self, role, lane, peers=()):
+    def start(self, role, lane, peers=(), profilers=True):
         """Start the sampler, and the profilers asked for, on one VM (returns at once). One command per line:
-        `a && b &` would put the whole chain, mkdir included, in the background."""
+        `a && b &` would put the whole chain, mkdir included, in the background. profilers=False starts the
+        sampler alone (cheap, for a long warm-up); start_profilers adds the rest later."""
         d = self.lane_dir(lane)
         cmd = [f'mkdir -p {d}',
                f'sudo nohup python3 {CODE}/sampler.py --out {d}/host-{role}.jsonl --peers {",".join(peers) or "-"} '
                f'> {d}/sampler.log 2>&1 < /dev/null &', f'echo $! > {d}/sampler.pid']
+        if profilers:
+            cmd.append(self.start_profilers(role, lane))
+        return '\n'.join(cmd)
+
+    def start_profilers(self, role, lane):
+        """perf and bpftrace (those asked for) on one VM, waiting until bpftrace is attached."""
+        d = self.lane_dir(lane)
+        cmd = [f'mkdir -p {d}']
         if self.opts['perf']:
             cmd += [f'sudo nohup perf record -F {PERF_HZ} -g -a -o {d}/perf-{role}.data > {d}/perf.log 2>&1 '
                     f'< /dev/null &', f'echo $! > {d}/perf.pid']

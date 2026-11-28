@@ -109,7 +109,16 @@ class RunConfig:
             if self.disk_gb * 1e9 < need_data:
                 raise ValueError(f'disk_gb {self.disk_gb} is too small for {self.hammerdb["warehouses"]} warehouses: '
                                  f'the database and its room to grow need about {need_data / 1e9:.0f} GB')
-            if self.spare_disk_gb * 1e9 < need_spare:
+            if self.hammerdb['snapshot']:
+                # Both disks start from one saved database; the lanes run one after the other on them.
+                if set(self.methods) - {'pg_basebackup', 'pgdelta-inplace'}:
+                    raise ValueError('a snapshot run copies with pg_basebackup and pgdelta-inplace only: a new '
+                                     'copy beside the old one would not fit')
+                if self.repeats != 1:
+                    raise ValueError('a snapshot run has one lane per method (each uses up the old copy)')
+                if self.spare_disk_gb:
+                    raise ValueError('a snapshot run has no spare disk: set spare_disk_gb to 0')
+            elif self.spare_disk_gb * 1e9 < need_spare:
                 raise ValueError(f'spare_disk_gb {self.spare_disk_gb} is too small: the pristine copy (S0 on the '
                                  f'source, B on the destination) needs about {need_spare / 1e9:.0f} GB')
         if self.where == 'gcp' and self.workload == 'pgbench' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:

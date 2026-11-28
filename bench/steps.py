@@ -38,8 +38,9 @@ RULES = {
 MATCH = {'vms': ('machine',), 'install': ('machine',), 'delete': ('machine',), 'check': (), 'publish': (),
          'calibrate': ('machine', 'disk_type'), 'analyze': (),
          'build': ('machine', 'disk_type'), 'copy': ('machine', 'disk_type'),
+         'prepare': ('machine',), 'preread': ('machine', 'disk_type'),
          'lane': ('machine', 'disk_type', 'link', 'change', 'chunk_size')}
-GROWS = {'build', 'copy', 'lane'}  # take longer with a bigger database
+GROWS = {'build', 'copy', 'lane', 'preread'}  # take longer with a bigger database
 
 
 def host_id() -> str:
@@ -51,6 +52,17 @@ def rule(cfg: RunConfig, kind: str) -> float:
     gb = cfg.database_bytes / 1e9
     if cfg.workload == 'hammerdb':
         h = cfg.hammerdb
+        if h.get('snapshot'):
+            disk = cost.DISK_MBPS.get(cfg.disk_type, 200)
+            if kind == 'prepare':
+                return 60
+            if kind == 'preread':
+                return gb * 1000 / disk
+            if kind == 'lane:pgdelta-inplace':
+                # warm-up (a guess until the meter measures it), reading both copies, the checks
+                return 60 * (20 + h['after_minutes']) + gb * 1000 / disk + 4 * gb
+            if kind == 'lane:pg_basebackup':
+                return 60 * (h['gap_minutes'] + h['after_minutes']) + gb * 1000 / cost.link_mbps(cfg.link) + 4 * gb
         if kind == 'build':
             return 300 + 15 * gb  # a guess until a run measures HammerDB's build here
         spare = cost.spare_mbps(cfg)
@@ -106,16 +118,25 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
     def add(step_id, label, kind=None, lane=None):
         steps.append({'id': step_id, 'kind': kind or step_id, 'label': label, 'lane': lane})
 
+    snap = cfg.workload == 'hammerdb' and cfg.hammerdb.get('snapshot')
+    lanes = cfg.lanes()
     if cfg.where == 'gcp':
-        add('vms', 'Create the two VMs')
+        add('vms', 'Create the VMs, both database disks from the snapshot' if snap else 'Create the VMs')
         add('install', 'Install PostgreSQL and the code')
+        if snap:
+            add('prepare', 'Cap the link, measure it, set up the source')
         if cfg.monitor.get('enabled'):
             add('calibrate', 'Install the profiling tools; measure disk, link and hashing ceilings')
-    add('build', 'Build the HammerDB database, then vacuum and freeze it' if cfg.workload == 'hammerdb'
-        else 'Build the database')
-    add('copy', 'Take the old copy, and keep the source as it was then' if cfg.workload == 'hammerdb'
-        else 'Take the old copy, then change 1% of rows')
-    for lane in cfg.lanes():
+    if snap:
+        if cfg.hammerdb.get('preread'):
+            add('preread', 'Read both copies once')
+        lanes = sorted(lanes, key=lambda lane: lane['method'] != 'pgdelta-inplace')
+    else:
+        add('build', 'Build the HammerDB database, then vacuum and freeze it' if cfg.workload == 'hammerdb'
+            else 'Build the database')
+        add('copy', 'Take the old copy, and keep the source as it was then' if cfg.workload == 'hammerdb'
+            else 'Take the old copy, then change 1% of rows')
+    for lane in lanes:
         add('lane:' + lane['id'], lane['label'], kind='lane:' + lane['method'], lane=lane['id'])
     if cfg.where == 'gcp':
         add('delete', 'Delete the VMs')

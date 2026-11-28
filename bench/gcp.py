@@ -164,12 +164,19 @@ def _code_tarball(path: Path) -> None:
 
 PROVISION = f"""set -e
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update > /dev/null
-sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 > /dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 iperf3 > /dev/null
 sudo systemctl stop postgresql > /dev/null 2>&1 || true
 sudo systemctl disable postgresql > /dev/null 2>&1 || true
+# A data disk created from a snapshot (bench/hammer_build.py) already holds a filesystem and the database: keep
+# it, grow the filesystem to the disk, and give its files to this VM's user. A new disk gets a filesystem.
 # -m 0: no blocks held back for root (ext4 keeps 5% by default, which the database can't use)
-sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-data
+if sudo blkid /dev/disk/by-id/google-data > /dev/null 2>&1; then restored=1; else
+  restored=0; sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-data; fi
 sudo mkdir -p /data && sudo mount -o noatime /dev/disk/by-id/google-data /data && sudo chown "$USER" /data
+if [ "$restored" = 1 ]; then
+  sudo resize2fs /dev/disk/by-id/google-data > /dev/null 2>&1
+  sudo chown -R "$USER": /data
+fi
 if [ -e /dev/disk/by-id/google-spare ]; then  # the HammerDB run's spare disk: the pristine copies (bench/hammer.py)
   sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-spare
   sudo mkdir -p /spare && sudo mount -o noatime /dev/disk/by-id/google-spare /spare && sudo chown "$USER" /spare
