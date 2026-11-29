@@ -236,12 +236,15 @@ def pg_series(records, t0, t1):
                              'walsender_waits': dict(sender_waits.most_common(8)), 'walsender_ssl': ssl}
 
 
-def workload(records, window, t0, t1, orders=()):
+def workload(records, window, t0, t1, orders=(), baseline=None):
     """The workload's commits per second before, during and after the copy (pg-source.jsonl), and the slowdown:
     1 - during / before. Each rate is the change in commits over a segment's first and last poll. With the
     new-orders poller's records (orders-source.jsonl), also new orders per minute in each segment, the number
-    Google's TPROC-C benchmark publishes."""
+    Google's TPROC-C benchmark publishes. A snapshot run gives its `baseline` [start, cut]: steady load after the
+    ramp-up, before the cut (the meter's forced checkpoints come after it); "before" is then that window, and
+    "behind" the stretch from the cut to the copy."""
     w0, w1 = window
+    b0, b1 = baseline if baseline else (w0, t0)
     rows = [(r['t'], sum(v[0] for v in r.get('db', {}).values())) for r in records if r.get('k') == 'q' and r.get('db')]
     placed = [(r['t'], r['orders']) for r in orders if r.get('k') == 'o' and r.get('orders') is not None]
 
@@ -251,12 +254,16 @@ def workload(records, window, t0, t1, orders=()):
             return None
         return round((seg[-1][1] - seg[0][1]) / (seg[-1][0] - seg[0][0]) * per, 1)
 
-    before, during, after = rate(rows, w0, t0), rate(rows, t0, t1), rate(rows, t1, w1)
+    before, during, after = rate(rows, b0, b1), rate(rows, t0, t1), rate(rows, t1, w1)
     out = {'before_commits_s': before, 'during_commits_s': during, 'after_commits_s': after,
            'slowdown': round(1 - during / before, 4) if before and during is not None else None}
+    if baseline:
+        out.update(baseline=[b0, b1], behind_commits_s=rate(rows, b1, t0))
     if placed:
-        out.update(before_new_orders_min=rate(placed, w0, t0, 60), during_new_orders_min=rate(placed, t0, t1, 60),
+        out.update(before_new_orders_min=rate(placed, b0, b1, 60), during_new_orders_min=rate(placed, t0, t1, 60),
                    after_new_orders_min=rate(placed, t1, w1, 60))
+        if baseline:
+            out['behind_new_orders_min'] = rate(placed, b1, t0, 60)
     return out
 
 
@@ -432,13 +439,15 @@ def lane_report(lane_dir, session):
                     by[stack.split(';', 1)[0]] += us
                 profiles[path.stem]['seconds_by_process'] = {k: round(v / 1e6, 2) for k, v in by.most_common()}
     pg_rows = load_jsonl(lane_dir / 'pg-source.jsonl')
-    load = (workload(pg_rows, meta['window'], t0, t1, load_jsonl(lane_dir / 'orders-source.jsonl'))
-            if meta.get('window') else None)
+    load = (workload(pg_rows, meta['window'], t0, t1, load_jsonl(lane_dir / 'orders-source.jsonl'),
+                     baseline=meta.get('baseline')) if meta.get('window') else None)
+    drv_rec = load_jsonl(lane_dir / 'host-driver.jsonl')
+    driver = host_series(drv_rec, t0, t1)[1] if drv_rec else None  # the HammerDB VM: is the load generator the limit?
     return {'lane': meta.get('arm') or lane_dir.name, 'method': meta.get('method'), 'elapsed_s': round(elapsed, 2),
             'workload': load, 'check': meta.get('check'), 'timing': meta.get('timing'),
             'phases': phases(meta, pg_x, events, recv), 'best_possible': best,
             'efficiency': round(best['seconds'] / elapsed, 3) if best['seconds'] else None,
-            'bottleneck_share': shares, 'source': src_x, 'dest': dst_x, 'postgres': pg_x,
+            'bottleneck_share': shares, 'source': src_x, 'dest': dst_x, 'driver': driver, 'postgres': pg_x,
             'pagediff': load_json(lane_dir / 'pagediff.json'), 'profiles': profiles,
             'disk_free': {'source': disk_free(src_rec), 'dest': disk_free(dst_rec)},
             'series': {'source': src, 'dest': dst, 'postgres': pg, 'sender': ev, 'receiver': rev,

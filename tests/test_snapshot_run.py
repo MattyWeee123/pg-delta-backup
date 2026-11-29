@@ -25,58 +25,145 @@ class Clock:
         self.now += max(0.0, seconds)
 
 
-def run_warm_up(share_at, **opts):
-    """warm_up with readings share_at(minutes since start); returns (result, minutes when on_baseline ran)."""
+def run_meter(share_at, **opts):
+    """meter with readings share_at(seconds since the cut) on a fake clock; returns (result, live calls)."""
     c = Clock()
-    start = c.now
-    h = {'change_target': 0.10, 'meter_minutes': 2.0, 'before_minutes': 5.0, 'warmup_max_minutes': 120.0, **opts}
-    baseline = []
-    result = hammer.warm_up(lambda: (share_at((c.now - start) / 60), 123), h, log=lambda m: None,
-                            on_baseline=lambda: baseline.append((c.now - start) / 60), clock=c.clock, sleep=c.sleep)
-    return result, baseline
+    cut = c.now
+    h = {**hammer.DEFAULTS, **opts}
+    heard = []
+    result = hammer.meter(lambda: (share_at(c.now - cut), 123), h, cut, log=lambda m: None, clock=c.clock,
+                          sleep=c.sleep, live=lambda readings, due: heard.append((len(readings), due)))
+    return result, heard
 
 
 class SnapshotRun(unittest.TestCase):
     def test_config(self):
         cfg = config.load(SNAP)
         self.assertEqual(cfg.hammerdb['change_target'], 0.10)
+        self.assertEqual((cfg.hammerdb['rampup_minutes'], cfg.hammerdb['baseline_minutes']), (10, 5.0))
         self.assertEqual(cfg.spare_disk_gb, 0)
         for bad in ({'methods': ['pg_basebackup', 'pgdelta']},  # a new copy beside the old one won't fit
                     {'repeats': 2}, {'spare_disk_gb': 100},
                     {'hammerdb': {**SNAP['hammerdb'], 'case': 'upgrade'}},
                     {'hammerdb': {**SNAP['hammerdb'], 'change_target': 1.5}},
+                    {'hammerdb': {**SNAP['hammerdb'], 'change_band': 0.2}},
+                    {'hammerdb': {**SNAP['hammerdb'], 'rampup_minutes': 2.5}},
+                    {'hammerdb': {**SNAP['hammerdb'], 'baseline_minutes': 0}},
                     {'hammerdb': {**SNAP['hammerdb'], 'snapshot': 'Bad Name'}},
                     {'hammerdb': {**SNAP['hammerdb'], 'save_snapshots': True}}):
             with self.assertRaises(ValueError, msg=bad):
                 config.load({**SNAP, **bad})
 
-    def test_warm_up_predicts_the_crossing(self):
-        # 1% a minute: readings at 2 and 4 minutes; the copy is due at 10, the baseline starts at 5
-        result, baseline = run_warm_up(lambda m: m / 100)
+    def test_meter_closes_in_on_the_aim(self):
+        # 1% a minute: the first reading at 15 s, then each halfway to the predicted 9.75%
+        result, heard = run_meter(lambda s: s / 6000)
         self.assertEqual(result['reason'], 'predicted')
-        self.assertEqual(result['copy_s'], 600.0)
-        self.assertEqual([r['s'] for r in result['readings']], [120.0, 240.0])
-        self.assertEqual(baseline, [5.0])
-        self.assertEqual(result['checkpoint_free_s'], 360.0)  # no forced checkpoint in the last 6 minutes
-        self.assertAlmostEqual(result['predicted_share'], 0.10)
+        self.assertAlmostEqual(result['copy_s'], 585.0, delta=1)  # 9.75 minutes
+        self.assertAlmostEqual(result['predicted_share'], 0.0975, places=4)
+        times = [r['s'] for r in result['readings']]
+        self.assertEqual(times[0], 15.0)
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertTrue(all(b < a for a, b in zip(gaps, gaps[1:])))  # closing in
+        self.assertLessEqual(len(times), 6)
+        self.assertEqual(heard[-1][1], 1000.0 + 585.0)  # the viewer hears when the copy is due
 
-    def test_warm_up_starts_at_once_past_the_target(self):
-        result, baseline = run_warm_up(lambda m: 0.3)  # already 30% at the first reading
-        self.assertEqual((result['reason'], result['copy_s'], baseline), ('reached', 120.0, [2.0]))
+    def test_meter_on_a_bending_curve_lands_in_the_band(self):
+        import math
+        curve = lambda s: 0.3 * (1 - math.exp(-s / 1800))  # bends down: a straight line predicts early
+        result, _ = run_meter(curve)
+        share = curve(result['copy_s'])
+        self.assertGreaterEqual(share, 0.095)
+        self.assertLess(share, 0.10)
 
-    def test_warm_up_gives_up(self):
-        result, baseline = run_warm_up(lambda m: 0.0, warmup_max_minutes=10.0)
+    def test_meter_refuses_a_first_reading_past_the_target(self):
+        with self.assertRaises(RuntimeError):
+            run_meter(lambda s: 0.3)
+
+    def test_meter_starts_at_once_inside_or_over_the_band(self):
+        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.097)
+        self.assertEqual((result['reason'], len(result['readings'])), ('in band', 2))
+        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.2)
+        self.assertEqual(result['reason'], 'over')
+
+    def test_meter_gives_up(self):
+        result, _ = run_meter(lambda s: 0.0, warmup_max_minutes=10.0)
         self.assertEqual(result['reason'], 'gave up')
         self.assertLessEqual(result['copy_s'], 600.0)
-        self.assertEqual(len(baseline), 1)
 
-    def test_warm_up_slowing_curve_starts_early_not_late(self):
-        import math
-        curve = lambda m: 0.3 * (1 - math.exp(-m / 30))  # bends down: the straight line overestimates the rate
-        result, _ = run_warm_up(curve)
-        self.assertEqual(result['reason'], 'predicted')
-        self.assertLess(curve(result['copy_s'] / 60), 0.10)  # a little under the target, not over
-        self.assertGreater(curve(result['copy_s'] / 60), 0.09)
+    def test_follow_and_cut(self):
+        class FakeVM:
+            def __init__(self, answers):
+                self.ip, self.name, self.said, self.answers = '10.0.0.2', 'vm', [], answers
+
+            def ssh(self, command, check=True, timeout=None):
+                self.said.append(command)
+                for key, value in self.answers:
+                    if key in command:
+                        return value() if callable(value) else value
+                return ''
+
+        behind = iter(['5000000', '1000', '-10'])
+        src = FakeVM([('CHECKPOINT', '0/3000028|0/3000100\n'), ('pg_replication_slots WHERE', '0\n')])
+        dst = FakeVM([('pg_last_wal_replay_lsn', lambda: next(behind))])
+        cut = hammer._cut(src, dst, True, hammer.DEFAULTS, log=lambda m: None)
+        self.assertEqual((cut['redo'], cut['end'], cut['lag_bytes']), ('0/3000028', '0/3000100', 5000000))
+        self.assertTrue(any('pg_ctl -D /data/S -m fast' in c for c in dst.said))  # the standby stopped
+        self.assertTrue(any('rm -f /data/S/standby.signal' in c for c in dst.said))
+        self.assertTrue(any('pg_drop_replication_slot' in c for c in src.said))  # its slot gone
+        src = FakeVM([('CHECKPOINT', '0/3000028|0/3000100\n'), ('write_lsn', '-1')])
+        dst = FakeVM([])
+        hammer._cut(src, dst, False, hammer.DEFAULTS, log=lambda m: None)
+        self.assertTrue(any('follow.pid' in c and 'kill' in c for c in dst.said))  # pg_receivewal stopped
+
+    def test_changed_counts_from_the_cut_to_the_copy(self):
+        sql = hammer.CHANGED.format(since='0/3000028', upto='0/9000060')
+        self.assertIn("end_lsn > '0/3000028' AND start_lsn < '0/9000060'", sql)
+        src = SimpleNamespace(ssh=lambda command: '500|10000|1234|0/3000028|0/9000060\n')
+        got = hammer._changed(src, 'pg', '0/3000028', '0/9000060')
+        self.assertEqual((got['share'], got['from'], got['to']), (0.05, '0/3000028', '0/9000060'))
+
+    def test_start_wal(self):
+        vm = SimpleNamespace(ssh=lambda c, check=True: 'START WAL LOCATION: 0/9000060 (file 000000010000000000000009)\n')
+        self.assertEqual(hammer._start_wal(vm, '/data/S'), '0/9000060')
+
+    def test_live_status(self):
+        import tempfile
+        from pathlib import Path
+        from bench.live import Live
+        with tempfile.TemporaryDirectory() as d:
+            live = Live(Path(d))
+            live.lane('pgdelta-inplace', 'pgdelta (in place)', target=0.1, band=0.005)
+            live.phase('ramp-up', 2000.0)
+            live.meter([{'s': 15.0, 'share': 0.01}], 1500.0)
+            got = json.loads((Path(d) / 'live.json').read_text())
+            self.assertEqual((got['phase'], got['phase_ends'], got['copy_due']), ('ramp-up', 2000.0, 1500.0))
+            self.assertEqual(got['readings'][0]['share'], 0.01)
+        Live(None).phase('baseline')  # no run folder: nothing written, nothing fails
+
+    def test_driver_vm_gets_a_sampler(self):
+        said = []
+        vm = SimpleNamespace(ssh=lambda command, **kw: said.append(command) or '')
+        mon = Monitor({'enabled': True}, psql='psql')
+        hammer._driver_monitor_start(mon, hammer.Driver(vm.ssh, '.', vm=vm), 'lane', '10.0.0.2')
+        self.assertIn('sampler.py --out /data/mon/lane/host-driver.jsonl', said[0])
+        self.assertNotIn('perf record', said[0])
+        hammer._driver_monitor_start(mon, hammer.Driver(vm.ssh, '.'), 'lane', '10.0.0.2')  # no VM: nothing
+        self.assertEqual(len(said), 1)
+
+    def test_titles_say_hammerdb(self):
+        from bench import runner
+        cfg = config.load({**SNAP, 'local_ssds': 16})
+        self.assertIn('480 warehouses, 256 users, 10% changed', runner.title_of(cfg))
+        self.assertIn('16 local SSDs', runner.title_of(cfg))
+        self.assertIn('10 min ramp-up', runner._setup_line(cfg)['schedule'])
+
+    def test_baseline_window_in_the_slowdown(self):
+        from bench.monitor import analyze
+        rows = [{'k': 'q', 't': t, 'db': {'tpcc': [c]}} for t, c in ((0, 0), (100, 1000), (200, 2000), (300, 2500),
+                                                                     (400, 3000), (500, 4000))]
+        out = analyze.workload(rows, [0, 500], 300, 400, baseline=[100, 200])
+        self.assertEqual((out['before_commits_s'], out['behind_commits_s'], out['during_commits_s']), (10.0, 5.0, 5.0))
+        self.assertEqual(out['slowdown'], 0.5)
 
     def test_wal_guard(self):
         import time

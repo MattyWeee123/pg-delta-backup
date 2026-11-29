@@ -85,10 +85,18 @@ def write(run_dir: Path, cfg: RunConfig, facts: dict, estimate: dict | None = No
     base = [v['elapsed'] for k, v in facts['lanes'].items() if k.startswith('pg_basebackup')]
     base_mean = mean(base) if base else None
 
+    snap = cfg.workload == 'hammerdb' and cfg.hammerdb.get('snapshot')
+    if snap:
+        h = cfg.hammerdb
+        what = (f"**Database:** HammerDB TPROC-C, {h['warehouses']:,} warehouses ({fmt_bytes(database)} on disk), "
+                f"{h['vus']} users. **Schedule:** {h['rampup_minutes']} min ramp-up, {h['baseline_minutes']:g} min "
+                f"baseline, the cut, then each copy at just under {h['change_target']:.0%} of pages changed since it.")
+    else:
+        what = (f'**Database:** pgbench scale {cfg.scale} ({fmt_bytes(database)} on disk). '
+                f'**Change:** 1% of rows, {cfg.change}. **Repeats:** {cfg.repeats}.')
     lines = [f'# Run {cfg.name}', '',
              f'{cfg.notes}' if cfg.notes else '',
-             f'**Where:** {cfg.where}. **Database:** pgbench scale {cfg.scale} ({fmt_bytes(database)} on disk). '
-             f'**Change:** 1% of rows, {cfg.change}. **Repeats:** {cfg.repeats}.', '']
+             f'**Where:** {cfg.where}. {what}', '']
     if cfg.where == 'gcp':
         vms = facts.get('vms', {})
         lines += [f"**VMs:** two {cfg.machine} in {', '.join(cfg.zones)}, each with a {cfg.disk_gb} GB {cfg.disk_type} "
@@ -114,6 +122,22 @@ def write(run_dir: Path, cfg: RunConfig, facts: dict, estimate: dict | None = No
     lines += ['', 'Every lane is timed the same way: on the machine doing the work, from just before the command '
               'starts to just after it exits. Each pgdelta copy is started with PostgreSQL and its rows compared '
               "with the source's (the copy check)."]
+    if snap:
+        lines += ['', '## Behind before each copy', '',
+                  'The destination followed the source until the cut, then fell behind until the copy started. '
+                  'The share changed is counted from the WAL summaries, from the cut to the copy\'s own start '
+                  'checkpoint.', '',
+                  '| Lane | Caught up at the cut | Behind (cut to copy) | Changed at the copy | In the band | Meter readings |',
+                  '|---|---|---|---|---|---|']
+        for lane in lanes:
+            b = (facts['lanes'].get(lane['id']) or {}).get('timing', {}).get('behind')
+            if not b:
+                continue
+            at = b.get('at_copy') or {}
+            share = f"{100 * at['share']:.2f}%" if at.get('share') is not None else '–'
+            band = '–' if 'in_band' not in at else ('yes' if at['in_band'] else '**no**')
+            lines.append(f"| {lane['label']} | {b['cut']['catchup_s']:.0f} s ({fmt_bytes(b['cut']['lag_bytes'])} behind) "
+                         f"| {b['outage_s']:.0f} s | {share} | {band} | {len(b['meter']['readings'])} |")
     verify = facts.get('verify', {})
     if base:
         lines += ['', "`pg_basebackup` skips old WAL and temporary files, so it sends less than S's whole directory."]

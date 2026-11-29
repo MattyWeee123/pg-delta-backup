@@ -63,6 +63,11 @@ svg { width: 100%; height: auto; display: block; }
 .steprow.failed { color: var(--hot); }
 .steprow .how { grid-column: 2 / 4; font-size: 11px; margin-top: -2px; }
 summary { cursor: pointer; }
+.live { background: var(--card); border: 1px solid var(--rule); border-radius: 12px; padding: 12px 16px; display: grid; gap: 6px; margin-top: 10px; font: 12px var(--mono); color: var(--muted); }
+.live b { color: var(--ink); font: 600 14px var(--mono); }
+.live .row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.live .big { color: var(--ink); font-weight: 600; }
+.live svg { color: var(--data); }
 @media (max-width: 560px) { .g { grid-template-columns: 8.5em 1fr 5.5em; } .timer { font-size: 1.5rem; } }
 </style>
 </head>
@@ -84,6 +89,11 @@ summary { cursor: pointer; }
     <div class="prog-head"><span class="eta" id="eta"></span><span class="eta-sub" id="eta-sub"></span><span class="eta-sub" id="eta-cost"></span></div>
     <div class="segs" id="segs" role="img" aria-label="the run's steps"></div>
     <details id="steps-box" open><summary class="eta-sub" id="steps-sum">steps</summary><div class="steps" id="steps"></div></details>
+  </section>
+  <section class="live" id="live" hidden aria-live="off">
+    <div class="row"><b id="live-phase"></b><span id="live-when"></span></div>
+    <div class="row" id="live-orders"></div>
+    <div class="row" id="live-meter"></div>
   </section>
   <div id="lanes"></div>
   <div class="legend">
@@ -340,11 +350,50 @@ function renderProgress() {
   }).join('');
 }
 
+// What a HammerDB lane is doing now (bench/live.py): the phase, new orders a minute, the change meter.
+function ordersRate(o, span) {  // new orders a minute over the last `span` seconds of samples [t, orders so far]
+  if (!o || o.length < 2) return null;
+  const last = o[o.length - 1]; let first = o[0];
+  for (let i = o.length - 2; i >= 0; i--) { first = o[i]; if (last[0] - o[i][0] >= span) break; }
+  return last[0] > first[0] ? (last[1] - first[1]) / (last[0] - first[0]) * 60 : null;
+}
+function spark(o) {  // each 10 s step's rate, as a small line
+  const r = []; for (let i = 1; i < o.length; i++) if (o[i][0] > o[i - 1][0]) r.push((o[i][1] - o[i - 1][1]) / (o[i][0] - o[i - 1][0]) * 60);
+  if (r.length < 2) return '';
+  const w = 220, h = 30, hi = Math.max(...r, 1);
+  const pts = r.map((v, i) => `${(i / (r.length - 1) * w).toFixed(1)},${(h - v / hi * (h - 2) - 1).toFixed(1)}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="new orders a minute over the lane"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+function renderLive() {
+  const L = run && run.live, box = $('live');
+  if (!L || !L.phase || run.meta.finished || L.phase === 'done') { box.hidden = true; return; }
+  box.hidden = false;
+  const now = nowS(), pct = (x) => `${(100 * x).toFixed(2)}%`;
+  const ph = L.phase.charAt(0).toUpperCase() + L.phase.slice(1);
+  $('live-phase').textContent = `${L.label || L.lane} · ${ph}`;
+  $('live-when').textContent = L.phase_started ? (L.phase_ends ? `${fmtD(now - L.phase_started)} of ${fmtD(L.phase_ends - L.phase_started)}`
+    : `${fmtD(now - L.phase_started)} so far`) : '';
+  const rate = ordersRate(L.orders, 60);
+  $('live-orders').innerHTML = rate == null ? 'New orders a minute: waiting for HammerDB …'
+    : `New orders a minute: <span class="big">${num(Math.round(rate))}</span> (last minute) ${spark(L.orders)}`;
+  let m = '';
+  if (L.cut) {
+    const rd = (L.readings || []).map((r) => `${fmtD(r.s)} ${pct(r.share)}`).join(' · ');
+    m = `Changed since the cut: ${rd || 'first reading at 0:15'}`;
+    const short = (x) => `${+(100 * x).toFixed(2)}%`;
+    if (L.target != null && L.band != null) m += ` · aiming just under ${short(L.target)} (${short(L.target - L.band)}–${short(L.target)})`;
+    if (L.phase === 'falling behind' && L.copy_due) m += ` · copy due in ≈ ${fmtD(L.copy_due - now)}`;
+    if (L.outage_s != null) m += ` · behind for ${fmtD(L.outage_s)} before the copy`;
+  }
+  $('live-meter').textContent = m;
+  $('live-meter').hidden = !m;
+}
+
 function frame(now) {
   const dt = lastFrame ? Math.min(0.1, (now - lastFrame) / 1000) : 0; lastFrame = now;
   if (playing) clock += dt * speed;
   render(dt * (run && run.meta.finished ? speed : 1));
-  if (now - lastProgress > 250) { lastProgress = now; if (run) renderProgress(); }
+  if (now - lastProgress > 250) { lastProgress = now; if (run) { renderProgress(); renderLive(); } }
   requestAnimationFrame(frame);
 }
 
@@ -362,7 +411,7 @@ async function loadRun(name, keepClock) {
   if (!firstLoad) {  // live update: keep particles, note when new events arrived
     for (const l of lanes) { const ev = data.lanes[l.id] || []; if (ev.length > l.events.length) { l.events = ev; l.seenWall = performance.now(); } }
     calibrate();
-    run.steps = data.steps;
+    run.steps = data.steps; run.live = data.live;
     const wasLive = !run.meta.finished; run.meta = data.meta;
     if (wasLive && data.meta.finished) { build(); clock = 0; playing = false; $('play').textContent = 'Replay as race'; document.title = 'pgdelta race'; }
     return;

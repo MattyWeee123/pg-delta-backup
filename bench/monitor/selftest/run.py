@@ -95,7 +95,7 @@ def main(argv=None):
                          "floor raised) and check that the evidence is kept")
     ap.add_argument('--snapshot', action='store_true',
                     help='with --hammer: a snapshot run (one saved database on both sides, the link capped)')
-    ap.add_argument('--change', type=float, default=0.05, help='the snapshot run\'s change target (share of pages)')
+    ap.add_argument('--change', type=float, default=0.10, help='the snapshot run\'s change target (share of pages)')
     ap.add_argument('--link', default='1gbit', help="the snapshot run's cap between the containers")
     ap.add_argument('--vus', type=int, default=1, help="the snapshot run's HammerDB users")
     ap.add_argument('--local-ssd', action='store_true',
@@ -254,8 +254,9 @@ def hammer_snapshot(a, src, dst, driver, run_dir, log):
                        'link': a.link, 'methods': ['pg_basebackup', 'pgdelta-inplace'],
                        'monitor': {'cloud_metrics': False},
                        'hammerdb': {'snapshot': 'pgd-selftest', 'warehouses': a.warehouses, 'build_vus': 4, 'vus': a.vus,
-                                    'gap_minutes': 1.0, 'before_minutes': 0.5, 'after_minutes': 0.5,
-                                    'change_target': a.change, 'meter_minutes': 0.25, 'warmup_max_minutes': 10.0,
+                                    'rampup_minutes': 1, 'baseline_minutes': 0.5, 'after_minutes': 0.5,
+                                    'change_target': a.change, 'first_reading_s': 3.0, 'meter_minutes': 0.25,
+                                    'warmup_max_minutes': 10.0,
                                     'wal_link_max': 0.9, 'checks': ['consistency', 'amcheck'], 'pgdelta_jobs': 2,
                                     'pg': pg}})
     h, PG = cfg.hammerdb, hammer.PG17
@@ -286,12 +287,17 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
     facts = hammer.snap_session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'snapshot session took {time.time() - started:.0f} s; analysis …')
     gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
-    warm = facts['lanes']['pgdelta-inplace']['timing']['warmup']
+    behind = {k: lane['timing']['behind'] for k, lane in facts['lanes'].items()}
+    warm = behind['pgdelta-inplace']['meter']
     inplace = facts['lanes']['pgdelta-inplace']
     sent_share = inplace['pages_sent'] / (inplace['pages_sent'] + inplace['pages_reused'])
     print(json.dumps({'link_mbit_s': facts['link_mbit_s'], 'preread': facts['preread'],
-                      'warmup': {k: warm[k] for k in ('reason', 'copy_s', 'predicted_share', 'checkpoint_free_s')},
-                      'readings': warm['readings'], 'pages_sent_share': round(sent_share, 4)}))
+                      'pages_sent_share': round(sent_share, 4),
+                      'behind': {k: {'cut': b['cut'], 'outage_s': b['outage_s'], 'at_copy': b.get('at_copy'),
+                                     'start_wal': facts['lanes'][k].get('start_wal'),
+                                     **{x: b['meter'][x] for x in ('reason', 'copy_s', 'predicted_share', 'readings')}}
+                                 for k, b in behind.items()}}))
+    live = json.loads((run_dir / 'live.json').read_text())
     lanes = {lane['lane']: lane for lane in json.loads((run_dir / 'profile.json').read_text())['lanes']}
     for lane_id, lane in lanes.items():
         print(json.dumps({'lane': lane_id, 'elapsed_s': lane['elapsed_s'], 'check': lane['check'],
@@ -300,8 +306,15 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
         f'link capped near {a.link} both ways': all(0.75 * cap < v < 1.05 * cap for v in facts['link_mbit_s'].values()),
         'both copies pass their checks': all(facts['lanes'][k]['check'].get('ok') for k in facts['lanes']),
         'the meter read the WAL summaries': len(warm['readings']) >= 1 and warm['readings'][-1]['share'] > 0,
+        'the destination followed until the cut, in both lanes': all(b['cut']['catchup_s'] >= 0 for b in behind.values()),
+        'the share at each copy was counted': all(b.get('at_copy', {}).get('pages', 0) > 0 for b in behind.values()),
+        'the summaries counted start at the cut and end at the copy': all(
+            (b.get('at_copy') or {}).get('from') == b['cut']['redo']
+            and (b.get('at_copy') or {}).get('to') == facts['lanes'][k].get('start_wal') for k, b in behind.items()),
+        'the viewer got the lanes and new orders': live.get('phase') == 'done' and len(live.get('orders', [])) >= 2,
         'pgdelta sent part of the copy, not all': 0 < sent_share < 1,
-        'the slowdown has a baseline': all((lanes[k]['workload'] or {}).get('before_commits_s') for k in lanes),
+        'the slowdown has a baseline': all((lanes[k]['workload'] or {}).get('before_commits_s')
+                                           and (lanes[k]['workload'] or {}).get('baseline') for k in lanes),
         'the old copy was used up in order': list(facts['lanes']) == ['pgdelta-inplace', 'pg_basebackup'],
     }
     if a.local_ssd:

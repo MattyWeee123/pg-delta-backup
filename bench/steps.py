@@ -62,11 +62,13 @@ def rule(cfg: RunConfig, kind: str) -> float:
                 return 60
             if kind == 'preread':
                 return gb * 1000 / disk
-            if kind == 'lane:pgdelta-inplace':
-                # warm-up (a guess until the meter measures it), reading both copies, the checks
-                return 60 * (20 + h['after_minutes']) + gb * 1000 / disk + 4 * gb
+            # ramp-up, baseline, falling behind to the change target (10 minutes: a guess until a run measures
+            # it), the copy, the after window, the check
+            fixed = 60 * (h['rampup_minutes'] + h['baseline_minutes'] + 10 + h['after_minutes']) + 4 * gb
+            if kind == 'lane:pgdelta-inplace':  # reads both copies
+                return fixed + gb * 1000 / disk
             if kind == 'lane:pg_basebackup':
-                return 60 * (h['gap_minutes'] + h['after_minutes']) + gb * 1000 / cost.link_mbps(cfg.link) + 4 * gb
+                return fixed + gb * 1000 / min(disk, cost.link_mbps(cfg.link))
         if kind == 'build':
             return 300 + 15 * gb  # a guess until a run measures HammerDB's build here
         spare = cost.spare_mbps(cfg)
@@ -130,7 +132,8 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
         if snap and cfg.local_ssds:
             add('stage', 'Copy the saved database onto the local SSDs')
         if snap:
-            add('prepare', 'Cap the link, measure it, set up the source')
+            add('prepare', ('Measure the link' if cfg.link == 'full' else 'Cap the link, measure it')
+                + ', set up the source')
         if cfg.monitor.get('enabled'):
             add('calibrate', 'Install the profiling tools; measure disk, link and hashing ceilings')
     if snap:
