@@ -87,7 +87,7 @@ DEFAULTS = {
     'change_band': 0.005,     # ... aiming inside [target - band, target); a share outside that is flagged
     'rampup_minutes': 10,     # snapshot runs: HammerDB's ramp-up (Google's AlloyDB Omni OLTP guide: 10 minutes)
     'baseline_minutes': 5.0,  # snapshot runs: steady load after the ramp-up, before the cut: the slowdown's baseline
-    'first_reading_s': 15.0,  # snapshot runs: the meter's first reading, this long after the cut
+    'first_reading_s': 3.0,   # snapshot runs: the meter's first reading, this long after the cut
     'catchup_max_s': 300.0,   # snapshot runs: the destination must reach the cut within this long
     'meter_minutes': 2.0,     # snapshot runs: the meter's next reading when the share isn't growing
     'warmup_max_minutes': 120.0,  # the meter gives up this long after the cut: the copy starts, the share is recorded
@@ -719,8 +719,9 @@ def meter(measure, h, cut_t, log=print, clock=time.time, sleep=time.sleep, live=
     so the line predicts a little early and each reading corrects it. Once that time is closer than another
     reading is worth (twice the last reading's own time, and at least 20 s), the meter stops, so no forced
     checkpoint comes just before the copy, and the copy starts at the predicted time. A reading inside the band
-    or over it starts the copy at once; the first reading already at the target is an error (the load changes
-    pages too fast for this target). `live(readings, copy_due)` hears each reading."""
+    or over it starts the copy at once, even the first (owner, November 29: start and report rather than fail
+    when the load changes pages faster than the meter can read them, as at 50 GB under the full load); the share
+    actually changed is counted after the copy. `live(readings, copy_due)` hears each reading."""
     target, band = h['change_target'], h['change_band']
     low, aim = target - band, target - band / 2
     deadline = cut_t + 60 * h['warmup_max_minutes']
@@ -742,11 +743,6 @@ def meter(measure, h, cut_t, log=print, clock=time.time, sleep=time.sleep, live=
         readings.append({'s': round(t - cut_t, 1), 'share': round(share, 5), 'wal_bytes': wal, 'measure_s': round(took, 1)})
         log(f'  {share:.2%} of pages changed {t - cut_t:.0f} s after the cut (reading {len(readings)}, '
             f'{took:.0f} s); WAL {wal / 1e9:.1f} GB')
-        if share >= target and len(readings) == 1:
-            if live:
-                live(readings, None)
-            raise RuntimeError(f'{share:.1%} of pages had changed {t - cut_t:.0f} s after the cut, already past the '
-                               f'{target:.0%} target at the first reading: the copy would start over it')
         if share >= low:
             return done('over' if share >= target else 'in band', clock(), share)
         slope = (share - last[1]) / (t - last[0]) if t > last[0] else 0.0

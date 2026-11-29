@@ -55,16 +55,16 @@ class SnapshotRun(unittest.TestCase):
                 config.load({**SNAP, **bad})
 
     def test_meter_closes_in_on_the_aim(self):
-        # 1% a minute: the first reading at 15 s, then each halfway to the predicted 9.75%
+        # 1% a minute: the first reading at 3 s, then each halfway to the predicted 9.75%
         result, heard = run_meter(lambda s: s / 6000)
         self.assertEqual(result['reason'], 'predicted')
         self.assertAlmostEqual(result['copy_s'], 585.0, delta=1)  # 9.75 minutes
         self.assertAlmostEqual(result['predicted_share'], 0.0975, places=4)
         times = [r['s'] for r in result['readings']]
-        self.assertEqual(times[0], 15.0)
+        self.assertEqual(times[0], 3.0)
         gaps = [b - a for a, b in zip(times, times[1:])]
         self.assertTrue(all(b < a for a, b in zip(gaps, gaps[1:])))  # closing in
-        self.assertLessEqual(len(times), 6)
+        self.assertLessEqual(len(times), 7)
         self.assertEqual(heard[-1][1], 1000.0 + 585.0)  # the viewer hears when the copy is due
 
     def test_meter_on_a_bending_curve_lands_in_the_band(self):
@@ -75,14 +75,15 @@ class SnapshotRun(unittest.TestCase):
         self.assertGreaterEqual(share, 0.095)
         self.assertLess(share, 0.10)
 
-    def test_meter_refuses_a_first_reading_past_the_target(self):
-        with self.assertRaises(RuntimeError):
-            run_meter(lambda s: 0.3)
+    def test_meter_starts_at_once_when_the_first_reading_is_past_the_target(self):
+        result, heard = run_meter(lambda s: 0.3)  # pages change faster than the meter reads: start, then report
+        self.assertEqual((result['reason'], len(result['readings']), result['copy_s']), ('over', 1, 3.0))
+        self.assertEqual(heard[-1][0], 1)
 
     def test_meter_starts_at_once_inside_or_over_the_band(self):
-        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.097)
+        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.097, first_reading_s=15.0)
         self.assertEqual((result['reason'], len(result['readings'])), ('in band', 2))
-        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.2)
+        result, _ = run_meter(lambda s: 0.02 if s < 20 else 0.2, first_reading_s=15.0)
         self.assertEqual(result['reason'], 'over')
 
     def test_meter_gives_up(self):

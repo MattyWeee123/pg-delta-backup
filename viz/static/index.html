@@ -379,7 +379,7 @@ function renderLive() {
   let m = '';
   if (L.cut) {
     const rd = (L.readings || []).map((r) => `${fmtD(r.s)} ${pct(r.share)}`).join(' · ');
-    m = `Changed since the cut: ${rd || 'first reading at 0:15'}`;
+    m = `Changed since the cut: ${rd || 'waiting for the first reading'}`;
     const short = (x) => `${+(100 * x).toFixed(2)}%`;
     if (L.target != null && L.band != null) m += ` · aiming just under ${short(L.target)} (${short(L.target - L.band)}–${short(L.target)})`;
     if (L.phase === 'falling behind' && L.copy_due) m += ` · copy due in ≈ ${fmtD(L.copy_due - now)}`;
