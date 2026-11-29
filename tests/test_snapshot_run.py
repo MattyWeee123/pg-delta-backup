@@ -223,6 +223,37 @@ class SnapshotRun(unittest.TestCase):
         self.assertLess(ids.index('preread'), ids.index('lane:pgdelta-inplace'))
         self.assertLess(ids.index('lane:pgdelta-inplace'), ids.index('lane:pg_basebackup'))
 
+    def test_offcpu_under_load_leaves_the_backends_out(self):
+        from bench.monitor.session import OFFCPU_COMMS_UNDER_LOAD
+        loaded = Monitor({}, offcpu_comms=OFFCPU_COMMS_UNDER_LOAD).start_profilers('source', 'pgdelta-inplace')
+        self.assertIn('--comm pg_basebackup --comm python3 >', loaded)
+        self.assertNotIn('--comm postgres', loaded)
+        self.assertIn('--comm postgres', Monitor({}).start_profilers('source', 'pgdelta-inplace'))
+
+    def test_a_failed_profile_fetch_is_named_not_fatal(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        class Mon:
+            def __init__(self):
+                self.fetched = []
+
+            def fetch(self, vm, role, lane, run_dir):
+                if role == 'source':
+                    raise subprocess.CalledProcessError(255, ['gcloud', 'compute', 'scp'], stderr=b'Connection reset')
+                self.fetched.append(role)
+
+        mon, said = Mon(), []
+        with tempfile.TemporaryDirectory() as d:
+            missing = gcp._fetch_profiles(mon, (('src', 'source'), ('dst', 'dest')), 'pg_basebackup', Path(d),
+                                          said.append)
+        self.assertEqual(mon.fetched, ['dest'])
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(missing[0].startswith('source: CalledProcessError'))
+        self.assertIn('Connection reset', missing[0])
+        self.assertIn('going on without them', said[0])
+
 
 class LocalSSD(unittest.TestCase):
     """The local SSD setup: the snapshot restores onto the data disk and is copied onto striped local SSDs."""

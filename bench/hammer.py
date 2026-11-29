@@ -60,7 +60,7 @@ from pathlib import Path
 from bench import cost, engine
 from bench.config import RunConfig
 from bench.live import Live
-from bench.monitor.session import Monitor, write_json
+from bench.monitor.session import OFFCPU_COMMS_UNDER_LOAD, Monitor, write_json
 from bench.steps import no_steps
 
 SPARE = '/spare'      # the spare disk: the pristine copies S0 (source) and B (destination), idle during copies
@@ -355,7 +355,7 @@ def session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=print, 
     gcp = gcp or gcp_module
     step = steps.step if steps else no_steps
     h = cfg.hammerdb
-    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql', offcpu_comms=OFFCPU_COMMS_UNDER_LOAD)
     upgrade = h['case'] == 'upgrade'
     src_bin = PG18 if upgrade else PG17
     facts = facts if facts is not None else {}
@@ -501,7 +501,7 @@ def _copy_phase(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, src_bin, log,
     live.stop_orders()
     live.phase('fetching the profiles' if mon.on else 'checking the copy')
     if mon.on:
-        gcp._monitor_lane_end(mon, cfg, src, dst, lane, times, path, run_dir, inplace_target=target)
+        gcp._monitor_lane_end(mon, cfg, src, dst, lane, times, path, run_dir, inplace_target=target, log=log)
         _driver_monitor_end(mon, driver, lane_id, run_dir, log)
     lane_dir = run_dir / 'lanes' / lane_id
     lane_dir.mkdir(parents=True, exist_ok=True)
@@ -903,7 +903,7 @@ def snap_session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=pr
     gcp = gcp or gcp_module
     step = steps.step if steps else no_steps
     h = cfg.hammerdb
-    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    mon = mon or Monitor(cfg.monitor, psql=f'{PG17}/psql', offcpu_comms=OFFCPU_COMMS_UNDER_LOAD)
     facts = facts if facts is not None else {}
     facts.update({'case': h['case'], 'hammerdb': {k: v for k, v in h.items() if k != 'pg'}, 'pg': h['pg'],
                   'lanes': {}, 'link': cfg.link})
@@ -1132,7 +1132,7 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
     dst = gcp.VM(f'pgd-hdb-{tag}-dst', cfg.zones[1])
     drv = gcp.VM(f'pgd-hdb-{tag}-drv', cfg.zones[0])
     created, lock = [], threading.Lock()
-    mon = Monitor(cfg.monitor, psql=f'{PG17}/psql')
+    mon = Monitor(cfg.monitor, psql=f'{PG17}/psql', offcpu_comms=OFFCPU_COMMS_UNDER_LOAD)
     facts = {}
 
     snap = h['snapshot']

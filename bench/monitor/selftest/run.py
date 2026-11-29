@@ -25,7 +25,7 @@ from pathlib import Path
 
 from bench import config, cost, gcp
 from bench.monitor import analyze
-from bench.monitor.session import Monitor
+from bench.monitor.session import OFFCPU_COMMS_UNDER_LOAD, Monitor
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -224,7 +224,7 @@ def hammer_session(a, src, dst, run_dir, log):
                                            'max_wal_size': '1GB', 'max_connections': 100}}})
     local = lambda command: subprocess.run(['bash', '-c', command], capture_output=True, text=True, check=True).stdout
     driver = hammer.Driver(local, str(REPO / 'benchmarks' / 'workloads' / 'hammerdb'), network=NET, sudo=False)
-    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
+    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql', offcpu_comms=OFFCPU_COMMS_UNDER_LOAD)
     started = time.time()
     if a.fail:
         return hammer_failure(a, cfg, src, dst, driver, mon, run_dir, log)
@@ -282,7 +282,7 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
     if a.local_ssd:  # as on a VM with local SSDs: the restored disk is /snap, and /data starts empty
         for vm in (src, dst):
             vm.ssh('sudo mkdir -p /snap && sudo chown bench /snap && mv /data/S /snap/S')
-    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
+    mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql', offcpu_comms=OFFCPU_COMMS_UNDER_LOAD)
     started = time.time()
     facts = hammer.snap_session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'snapshot session took {time.time() - started:.0f} s; analysis …')

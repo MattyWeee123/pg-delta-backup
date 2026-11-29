@@ -384,18 +384,38 @@ def _monitor_session(mon: Monitor, cfg: RunConfig, src: VM, dst: VM, run_dir: Pa
     write_json(run_dir / 'calibration.json', merge_calibration(parts))
 
 
+def _fetch_profiles(mon: Monitor, vms, lane_id: str, run_dir: Path, log=print) -> list[str]:
+    """Fetch each VM's profiling tarball; one that can't be fetched is logged and named, not fatal: the copy's
+    time, its check and its share don't depend on it."""
+    def one(pair):
+        vm, role = pair
+        try:
+            mon.fetch(vm, role, lane_id, run_dir)
+            return None
+        except Exception as exc:
+            said = (getattr(exc, 'stderr', None) or b'')
+            said = said.decode(errors='replace') if isinstance(said, bytes) else str(said)
+            miss = f'{role}: {type(exc).__name__} {said.strip()[-300:]}'.strip()
+            log(f'  profiling: the {role} profiles were not fetched ({miss}); going on without them')
+            return miss
+    with ThreadPoolExecutor(2) as pool:
+        return [m for m in pool.map(one, vms) if m]
+
+
 def _monitor_lane_end(mon: Monitor, cfg: RunConfig, src: VM, dst: VM, lane: dict, times: dict, path: Path,
-                      run_dir: Path, inplace_target: str) -> None:
+                      run_dir: Path, inplace_target: str, log=print) -> None:
     """After a copy: stop and fetch the profiling on both VMs, record the lane's timing and progress events
     beside them, and the optional extras (true changed pages, pg_verifybackup's time)."""
     lane_id = lane['id']
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda pair: pair[0].ssh(mon.stop(pair[1], lane_id), timeout=1800),
                       ((src, 'source'), (dst, 'dest'))))
-        list(pool.map(lambda pair: mon.fetch(pair[0], pair[1], lane_id, run_dir), ((src, 'source'), (dst, 'dest'))))
+    missing = _fetch_profiles(mon, ((src, 'source'), (dst, 'dest')), lane_id, run_dir, log)
     lane_dir = run_dir / 'lanes' / lane_id
     lane_dir.mkdir(parents=True, exist_ok=True)
     meta = {**times, 'method': lane['method'], 'arm': lane_id}
+    if missing:
+        meta['profiles_missing'] = missing
     if lane['method'] == 'pg_basebackup' and mon.opts['verify_backup']:
         out = dst.ssh(f'S=$(date +%s.%N); {PGBIN}/pg_verifybackup -q /data/full; E=$(date +%s.%N); '
                       f'echo "$S $E"', check=False, timeout=7200).split()
