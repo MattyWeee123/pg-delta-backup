@@ -36,11 +36,13 @@ RULES = {
 # Settings that must match for an earlier run's step to predict this one (cloud runs; a laptop run matches
 # on the computer instead of machine and disk).
 MATCH = {'vms': ('machine',), 'install': ('machine',), 'delete': ('machine',), 'check': (), 'publish': (),
-         'calibrate': ('machine', 'disk_type'), 'analyze': (),
+         'calibrate': ('machine', 'disk_type', 'local_ssds'), 'analyze': (),
          'build': ('machine', 'disk_type'), 'copy': ('machine', 'disk_type'),
-         'prepare': ('machine',), 'preread': ('machine', 'disk_type'),
-         'lane': ('machine', 'disk_type', 'link', 'change', 'chunk_size')}
-GROWS = {'build', 'copy', 'lane', 'preread'}  # take longer with a bigger database
+         'stage': ('machine', 'disk_type', 'local_ssds'),
+         'prepare': ('machine',), 'preread': ('machine', 'disk_type', 'local_ssds'),
+         'lane': ('machine', 'disk_type', 'local_ssds', 'link', 'change', 'chunk_size')}
+GROWS = {'build', 'copy', 'lane', 'preread', 'stage'}  # take longer with a bigger database
+LOCAL_SSD_MBPS = 2000  # rough sequential rate of the striped local SSDs (a guess until a run measures it)
 
 
 def host_id() -> str:
@@ -53,7 +55,9 @@ def rule(cfg: RunConfig, kind: str) -> float:
     if cfg.workload == 'hammerdb':
         h = cfg.hammerdb
         if h.get('snapshot'):
-            disk = cost.DISK_MBPS.get(cfg.disk_type, 200)
+            disk = LOCAL_SSD_MBPS if cfg.local_ssds else cost.DISK_MBPS.get(cfg.disk_type, 200)
+            if kind == 'stage':  # read from the disk restored from the snapshot
+                return 60 + gb * 1000 / cost.DISK_MBPS.get(cfg.disk_type, 200)
             if kind == 'prepare':
                 return 60
             if kind == 'preread':
@@ -101,7 +105,7 @@ def expect(cfg: RunConfig, kind: str, past: list[dict]) -> tuple[float, str]:
         old = run['config']
         if old.get('where') != cfg.where or (cfg.where == 'laptop' and run.get('host') != host_id()):
             continue
-        if any(old.get(f) != getattr(cfg, f) for f in fields):
+        if any(old.get(f, getattr(RunConfig, f, None)) != getattr(cfg, f) for f in fields):  # older runs: defaults
             continue
         took = [s['finished'] - s['started'] for s in run.get('steps', [])
                 if s.get('kind') == kind and s.get('started') and s.get('finished') and not s.get('failed')]
@@ -123,6 +127,8 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
     if cfg.where == 'gcp':
         add('vms', 'Create the VMs, both database disks from the snapshot' if snap else 'Create the VMs')
         add('install', 'Install PostgreSQL and the code')
+        if snap and cfg.local_ssds:
+            add('stage', 'Copy the saved database onto the local SSDs')
         if snap:
             add('prepare', 'Cap the link, measure it, set up the source')
         if cfg.monitor.get('enabled'):

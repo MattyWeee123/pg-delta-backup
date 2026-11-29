@@ -92,7 +92,8 @@ def preflight(cfg: RunConfig) -> dict:
         report['problems'].append(f'could not read quotas: {exc}')
         return report
     checks = [('CPUS', need_cpus), (FAMILY_QUOTA.get(family, 'CPUS'), need_cpus), ('CPUS_ALL_REGIONS', need_cpus),
-              ('SSD_TOTAL_GB', need_ssd)] + ([('DISKS_TOTAL_GB', need_hdd)] if need_hdd else [])
+              ('SSD_TOTAL_GB', need_ssd)] + ([('DISKS_TOTAL_GB', need_hdd)] if need_hdd else []) \
+        + ([('LOCAL_SSD_TOTAL_GB', 2 * cfg.local_ssds * cost.LOCAL_SSD_GIB)] if cfg.local_ssds else [])
     for metric, need in checks:
         if metric in quotas:
             used, limit = quotas[metric]
@@ -167,15 +168,28 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update > /dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 iperf3 > /dev/null
 sudo systemctl stop postgresql > /dev/null 2>&1 || true
 sudo systemctl disable postgresql > /dev/null 2>&1 || true
+# With local NVMe SSDs (bench/config.py local_ssds) the run works on them, striped at /data, and the data disk,
+# restored from the snapshot, is mounted at /snap to copy from (bench/hammer.py STAGE). Otherwise the data
+# disk is /data.
+nvme=$(ls /dev/disk/by-id/google-local-nvme-ssd-* 2>/dev/null | grep -v part || true)
+if [ -n "$nvme" ]; then data=/snap; else data=/data; fi
 # A data disk created from a snapshot (bench/hammer_build.py) already holds a filesystem and the database: keep
 # it, grow the filesystem to the disk, and give its files to this VM's user. A new disk gets a filesystem.
 # -m 0: no blocks held back for root (ext4 keeps 5% by default, which the database can't use)
 if sudo blkid /dev/disk/by-id/google-data > /dev/null 2>&1; then restored=1; else
   restored=0; sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-data; fi
-sudo mkdir -p /data && sudo mount -o noatime /dev/disk/by-id/google-data /data && sudo chown "$USER" /data
+sudo mkdir -p $data && sudo mount -o noatime /dev/disk/by-id/google-data $data && sudo chown "$USER" $data
 if [ "$restored" = 1 ]; then
   sudo resize2fs /dev/disk/by-id/google-data > /dev/null 2>&1
-  sudo chown -R "$USER": /data
+  sudo chown -R "$USER": $data
+fi
+if [ -n "$nvme" ]; then
+  # One striped volume (RAID 0) over every local SSD. The inode tables and journal are written now
+  # (lazy_*_init=0), not by a kernel thread in the background during the measurements; no discard pass.
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends mdadm > /dev/null
+  sudo mdadm --create /dev/md0 --level=0 --raid-devices=$(echo $nvme | wc -w) $nvme --run > /dev/null 2>&1
+  sudo mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/md0
+  sudo mkdir -p /data && sudo mount -o noatime /dev/md0 /data && sudo chown "$USER" /data
 fi
 if [ -e /dev/disk/by-id/google-spare ]; then  # the HammerDB run's spare disk: the pristine copies (bench/hammer.py)
   sudo mkfs.ext4 -q -F -m 0 /dev/disk/by-id/google-spare
@@ -342,7 +356,7 @@ def _monitor_session(mon: Monitor, cfg: RunConfig, src: VM, dst: VM, run_dir: Pa
         list(pool.map(lambda vm: vm.ssh(MONITOR_INSTALL, timeout=900), (src, dst)))
     write_json(run_dir / 'roles.json', {'source': src.name, 'dest': dst.name, 'source_ip': src.ip,
                                         'dest_ip': dst.ip})
-    write_json(run_dir / 'limits.json', gcp_limits.expected(cfg.machine, cfg.disk_type, cfg.disk_gb))
+    write_json(run_dir / 'limits.json', gcp_limits.expected(cfg.machine, cfg.disk_type, cfg.disk_gb, cfg.local_ssds))
     commit = _commit()
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda pair: (pair[0].ssh(mon.facts(pair[1], PGBIN, commit)),

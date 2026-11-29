@@ -121,5 +121,53 @@ class SnapshotRun(unittest.TestCase):
         self.assertLess(ids.index('lane:pgdelta-inplace'), ids.index('lane:pg_basebackup'))
 
 
+class LocalSSD(unittest.TestCase):
+    """The local SSD setup: the snapshot restores onto the data disk and is copied onto striped local SSDs."""
+
+    def test_config(self):
+        cfg = config.load({**SNAP, 'local_ssds': 16})
+        self.assertEqual(cfg.local_ssds, 16)
+        for bad in ({'local_ssds': 3},  # not a count an N2 accepts
+                    {'local_ssds': 1},  # one disk: nothing to stripe
+                    {'local_ssds': 2, 'hammerdb': {**SNAP['hammerdb'], 'warehouses': 4800,
+                                                   'snapshot': 'pgd-hdb4800-s0-hdb500gb2729'}}):  # too small
+            with self.assertRaises(ValueError, msg=bad):
+                config.load({**SNAP, **bad})
+        with self.assertRaises(ValueError):  # local SSDs start empty: only a snapshot run can fill them
+            config.load({'where': 'gcp', 'local_ssds': 16})
+
+    def test_disk_flags(self):
+        flags = hammer.disk_args(config.load({**SNAP, 'local_ssds': 16}), 'vm')
+        self.assertIn('source-snapshot=pgd-hdb480-s0-hdb50gb0a31', flags[0])
+        self.assertEqual(flags[1:], ['--local-ssd=interface=NVME'] * 16)
+        self.assertEqual(len(hammer.disk_args(config.load(SNAP), 'vm')), 1)  # no spare disk, no local SSDs
+
+    def test_provision_stripes_and_moves_the_snapshot(self):
+        p = gcp.PROVISION
+        self.assertIn('if [ -n "$nvme" ]; then data=/snap; else data=/data; fi', p)
+        self.assertLess(p.index('data=/snap'), p.index('mount -o noatime /dev/disk/by-id/google-data $data'))
+        self.assertLess(p.index('mdadm --create /dev/md0 --level=0'), p.index('mount -o noatime /dev/md0 /data'))
+        self.assertIn('lazy_itable_init=0', p)  # no background zeroing during the measurements
+
+    def test_stage_checks_the_copy(self):
+        self.assertIn('/snap/S', hammer.STAGE)
+        self.assertIn('exit 1', hammer.STAGE)  # sizes must match
+        self.assertLess(hammer.STAGE.index('du -sb'), hammer.STAGE.index('umount /snap'))
+
+    def test_steps_cost_and_limits(self):
+        from bench import cost
+        from bench.monitor import limits
+        cfg = config.load({**SNAP, 'local_ssds': 16})
+        ids = [s['id'] for s in steps.plan(cfg)]
+        self.assertEqual(ids[:4], ['vms', 'install', 'stage', 'prepare'])
+        self.assertNotIn('stage', [s['id'] for s in steps.plan(config.load(SNAP))])
+        extra = cost.hourly(cfg) - cost.hourly(config.load(SNAP))
+        self.assertAlmostEqual(extra, 2 * 16 * 375 * cost.LOCAL_SSD_MONTHLY / cost.HOURS_PER_MONTH, places=3)
+        got = limits.expected('n2-highmem-16', 'pd-ssd', 900, local_ssds=16)
+        self.assertEqual(got['disk_mib_s'], 6240)
+        self.assertTrue(any('24 or more vCPUs' in n for n in got['notes']))
+        self.assertEqual(limits.expected('n2-highmem-16', 'pd-ssd', 900)['disk_mib_s'], 672)  # pd-ssd unchanged
+
+
 if __name__ == '__main__':
     unittest.main()

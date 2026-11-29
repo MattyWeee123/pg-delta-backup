@@ -23,6 +23,10 @@ N2_VM = {(8, 15): (800, {'pd-balanced': 15000, 'pd-ssd': 15000}),
          (16, 31): (1200, {'pd-balanced': 20000, 'pd-ssd': 25000}),
          (32, 63): (1200, {'pd-balanced': 50000, 'pd-ssd': 60000})}
 NET_PER_VCPU_GBIT, NET_MAX_GBIT = {'n2': 2}, {'n2': 32}
+# Local NVMe SSDs, by how many are attached: (read MiB/s, read IOPS). https://docs.cloud.google.com/compute/docs/
+# disks/local-ssd, "NVMe Local SSD performance" (read November 28, 2026); N2 needs 24 or more vCPUs to reach them.
+LOCAL_SSD = {1: (660, 170000), 2: (1320, 340000), 4: (2650, 680000), 8: (2650, 680000),
+             16: (6240, 1600000), 24: (9360, 2400000)}
 
 
 def vcpus(machine):
@@ -30,12 +34,17 @@ def vcpus(machine):
     return int(found.group(1)) if found else None
 
 
-def expected(machine, disk_type, disk_gib):
-    """{'disk_mib_s', 'disk_iops', 'net_gbit_s', 'notes'}: Google's stated ceilings; None where not on file."""
+def expected(machine, disk_type, disk_gib, local_ssds=0):
+    """{'disk_mib_s', 'disk_iops', 'net_gbit_s', 'notes'}: Google's stated ceilings; None where not on file.
+    With local_ssds, the disk figures are those of that many local SSDs (the run's /data), not the data disk's."""
     family, cores, notes = machine.split('-')[0], vcpus(machine), []
     spec = DISK.get(disk_type)
     mib = iops = None
-    if spec:
+    if local_ssds:
+        mib, iops = LOCAL_SSD.get(local_ssds, (None, None))
+        if family == 'n2' and cores and cores < 24:
+            notes.append(f'Google gives local SSD figures for N2 with 24 or more vCPUs; this one has {cores}')
+    elif spec:
         mib = min(spec['mib_per_gib'] * disk_gib + spec['mib_base'], spec['mib_max'])
         iops = min(spec['iops_per_gib'] * disk_gib + spec['iops_base'], spec['iops_max'])
         row = next(((m, i) for (lo, hi), (m, i) in N2_VM.items() if family == 'n2' and cores and lo <= cores <= hi),

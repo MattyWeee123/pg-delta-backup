@@ -5,7 +5,7 @@ for deciding "is this a few cents or a few dollars?", not billing. Check the con
 """
 from __future__ import annotations
 
-from bench.config import RunConfig
+from bench.config import LOCAL_SSD_GIB, RunConfig
 
 # $/hour for the whole VM (vCPUs + memory)
 MACHINE_HOURLY = {
@@ -20,6 +20,7 @@ VCPUS = {'e2-standard-2': 2, 'e2-standard-4': 4, 'e2-standard-8': 8, 'n2-standar
          'n2d-highcpu-8': 8, 'n2-standard-16': 16, 'n2-standard-32': 32, 'n2-highmem-8': 8, 'n2-highmem-16': 16}
 # $/GB-month for the data disk; a 20 GB pd-balanced boot disk comes on top
 DISK_MONTHLY = {'pd-standard': 0.04, 'pd-balanced': 0.10, 'pd-ssd': 0.17}
+LOCAL_SSD_MONTHLY = 0.08  # $/GB-month for local NVMe SSD (approximate list price)
 BOOT_GB = 20
 HOURS_PER_MONTH = 730
 DISK_MBPS = {'pd-standard': 120, 'pd-balanced': 200, 'pd-ssd': 400}  # rough sequential rates at these sizes
@@ -43,7 +44,8 @@ def hourly(cfg: RunConfig) -> float:
     """Dollars per hour while the run's two VMs exist: the machines, their data disks and boot disks."""
     machine = MACHINE_HOURLY.get(cfg.machine, 0.30)
     disks = (cfg.disk_gb * DISK_MONTHLY.get(cfg.disk_type, 0.10) + BOOT_GB * 0.10
-             + cfg.spare_disk_gb * DISK_MONTHLY.get(cfg.spare_disk_type, 0.04)) / HOURS_PER_MONTH
+             + cfg.spare_disk_gb * DISK_MONTHLY.get(cfg.spare_disk_type, 0.04)
+             + cfg.local_ssds * LOCAL_SSD_GIB * LOCAL_SSD_MONTHLY) / HOURS_PER_MONTH
     driver = 0.0
     if cfg.workload == 'hammerdb':  # the HammerDB VM and its 50 GB boot disk
         driver = MACHINE_HOURLY.get(cfg.hammerdb['driver_machine'], 0.30) + 50 * 0.10 / HOURS_PER_MONTH

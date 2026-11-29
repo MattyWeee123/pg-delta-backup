@@ -17,6 +17,8 @@ METHODS = ('pg_basebackup', 'pgdelta', 'pgdelta-inplace')  # pgdelta's two arms:
 DEFAULT_METHODS = ('pg_basebackup', 'pgdelta', 'pgdelta-inplace')
 CHANGES = ('hot', 'uniform')
 LINK = re.compile(r'^(full|\d+(mbit|gbit))$')
+LOCAL_SSD_GIB = 375  # one local NVMe SSD (Google's Local SSD page)
+LOCAL_SSD_COUNTS = (0, 2, 4, 8, 16, 24)  # what an N2 with 12–40 vCPUs accepts (one disk can't be striped)
 
 PRESETS = {
     'quick': {'machine': 'n2-standard-4', 'disk_type': 'pd-balanced', 'disk_gb': 50, 'scale': 50},
@@ -47,6 +49,9 @@ class RunConfig:
     disk_gb: int = 50                           # gcp
     spare_disk_type: str = 'pd-standard'        # gcp, hammerdb: the spare disk at /spare (pristine copies only)
     spare_disk_gb: int = 0                      # gcp, hammerdb: its size (required there; 0 elsewhere)
+    local_ssds: int = 0                         # gcp, hammerdb snapshot runs: local NVMe SSDs (375 GiB each), striped
+                                                # at /data; the snapshot restores onto the data disk (at /snap) and
+                                                # is copied onto them before the run
     region: str = 'us-central1'                 # gcp
     zones: list = field(default_factory=lambda: ['us-central1-a', 'us-central1-b'])  # gcp: source, destination
     ttl_minutes: int = 120                      # gcp: VMs are labelled to expire after this
@@ -106,7 +111,12 @@ class RunConfig:
             # a checkpoint (it grew past 120 GB in the first full-size run) and new rows; on the destination,
             # the new copy plus the WAL streamed while it runs. The spare disk holds one pristine copy.
             need_data, need_spare = 1.5 * self.database_bytes, 1.1 * self.database_bytes
-            if self.disk_gb * 1e9 < need_data:
+            if self.local_ssds:
+                # The run works on the local SSDs; the data disk only holds the snapshot to copy from.
+                if self.local_ssds * LOCAL_SSD_GIB * 2**30 < need_data:
+                    raise ValueError(f'{self.local_ssds} local SSDs are too small for {self.hammerdb["warehouses"]} '
+                                     f'warehouses: the database and its room to grow need about {need_data / 1e9:.0f} GB')
+            elif self.disk_gb * 1e9 < need_data:
                 raise ValueError(f'disk_gb {self.disk_gb} is too small for {self.hammerdb["warehouses"]} warehouses: '
                                  f'the database and its room to grow need about {need_data / 1e9:.0f} GB')
             if self.hammerdb['snapshot']:
@@ -121,6 +131,11 @@ class RunConfig:
             elif self.spare_disk_gb * 1e9 < need_spare:
                 raise ValueError(f'spare_disk_gb {self.spare_disk_gb} is too small: the pristine copy (S0 on the '
                                  f'source, B on the destination) needs about {need_spare / 1e9:.0f} GB')
+        if self.local_ssds not in LOCAL_SSD_COUNTS:
+            raise ValueError(f'local_ssds must be one of {LOCAL_SSD_COUNTS} (the counts an N2 accepts, striped)')
+        if self.local_ssds and not (self.workload == 'hammerdb' and self.hammerdb.get('snapshot')):
+            raise ValueError('local_ssds is for hammerdb snapshot runs: local SSDs start empty, so the run copies a '
+                             'snapshot onto them')
         if self.where == 'gcp' and self.workload == 'pgbench' and self.disk_gb * 1e9 < 3 * self.scale * 15e6:
             raise ValueError(f'disk_gb {self.disk_gb} is too small for scale {self.scale}: '
                              f'the source and two copies need about {3 * self.scale * 15e6 / 1e9:.0f} GB')

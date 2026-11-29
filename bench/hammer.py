@@ -751,7 +751,49 @@ def snap_session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=pr
     return facts
 
 
+def disk_args(cfg, name):
+    """gcloud's disk flags for a database VM: the data disk (from the snapshot in a snapshot run), then the spare
+    disk (runs that build their database) or the local SSDs (cfg.local_ssds)."""
+    snap = cfg.hammerdb['snapshot']
+    source = f',source-snapshot={snap}' if snap else ''
+    disk = [f'--create-disk=name={name}-data,size={cfg.disk_gb},type={cfg.disk_type},device-name=data,'
+            f'auto-delete=yes{source}']
+    if not snap:
+        disk.append(f'--create-disk=name={name}-spare,size={cfg.spare_disk_gb},type={cfg.spare_disk_type},'
+                    'device-name=spare,auto-delete=yes')
+    return disk + ['--local-ssd=interface=NVME'] * cfg.local_ssds
+
+
+# Local SSDs start empty: copy the saved database from the disk restored from the snapshot (/snap) onto them
+# (/data), eight files at a time, since a disk fresh from a snapshot reads faster with several reads in flight.
+# The directories go first, with their modes, by tar; then the files; then the sizes must match. Prints the
+# bytes copied and the start and end times. /snap is unmounted after, so nothing in the run reads it.
+STAGE = """set -e
+t0=$(date +%s.%N)
+mkdir -p /data/S
+cd /snap/S
+find . -type d -print0 | tar --null --no-recursion -cf - -T - | tar -xf - -C /data/S
+find . -type f -print0 | xargs -0 -n 64 -P 8 cp -a --parents -t /data/S
+sync
+a=$(du -sb /snap/S | cut -f1); b=$(du -sb /data/S | cut -f1)
+[ "$a" = "$b" ] || { echo "the copy onto the local SSDs is $b bytes, the saved database $a" >&2; exit 1; }
+t1=$(date +%s.%N)
+cd /
+if mountpoint -q /snap; then sudo umount /snap; fi
+echo "$b $t0 $t1"
+"""
+
+
 def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, trusted, facts, lane_ends):
+    if cfg.local_ssds:
+        log(f'copying the saved database onto the {cfg.local_ssds} local SSDs of both VMs …')
+        with step('stage'):
+            with ThreadPoolExecutor(2) as pool:
+                outs = list(pool.map(lambda vm: vm.ssh(STAGE, timeout=24 * 3600).split(), (src, dst)))
+            facts['stage'] = {role: {'bytes': int(o[0]), 's': round(float(o[2]) - float(o[1]), 1)}
+                              for role, o in zip(('source', 'dest'), outs)}
+            log('  ' + '; '.join(f"{role} {v['bytes'] / 1e9:.1f} GB in {v['s']:.0f} s "
+                                 f"({v['bytes'] / max(v['s'], 0.1) / 1e6:.0f} MB/s)" for role, v in facts['stage'].items()))
     with step('prepare'):
         if cfg.link != 'full':
             log(f'capping the link between the database VMs at {cfg.link} …')
@@ -878,12 +920,7 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
     snap = h['snapshot']
 
     def create(vm, machine, data_disk):
-        source = f',source-snapshot={snap}' if snap else ''
-        disk = ([f'--create-disk=name={vm.name}-data,size={cfg.disk_gb},type={cfg.disk_type},device-name=data,'
-                 f'auto-delete=yes{source}'] if data_disk else [])
-        if data_disk and not snap:
-            disk.append(f'--create-disk=name={vm.name}-spare,size={cfg.spare_disk_gb},type={cfg.spare_disk_type},'
-                        'device-name=spare,auto-delete=yes')
+        disk = disk_args(cfg, vm.name) if data_disk else []
         out = gcp.gcloud('compute', 'instances', 'create', vm.name, '--zone', vm.zone, '--machine-type', machine,
                          '--image-family', gcp.IMAGE[0], '--image-project', gcp.IMAGE[1],
                          '--boot-disk-size', f'{cost.BOOT_GB if data_disk else 50}GB', '--boot-disk-type', 'pd-balanced',

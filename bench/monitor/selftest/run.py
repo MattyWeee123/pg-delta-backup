@@ -98,6 +98,9 @@ def main(argv=None):
     ap.add_argument('--change', type=float, default=0.05, help='the snapshot run\'s change target (share of pages)')
     ap.add_argument('--link', default='1gbit', help="the snapshot run's cap between the containers")
     ap.add_argument('--vus', type=int, default=1, help="the snapshot run's HammerDB users")
+    ap.add_argument('--local-ssd', action='store_true',
+                    help="the snapshot run's local SSD setup: the saved database starts in /snap and is copied "
+                         "onto /data (standing in for the striped local SSDs) before the run")
     a = ap.parse_args(argv)
     log = lambda m: print(time.strftime('%H:%M:%S'), m, flush=True)
     run_dir = a.out or Path(tempfile.mkdtemp(prefix='pgdmon-'))
@@ -247,6 +250,7 @@ def hammer_snapshot(a, src, dst, driver, run_dir, log):
     from bench import hammer
     pg = {'shared_buffers': '256MB', 'effective_cache_size': '1GB', 'max_wal_size': '1GB', 'max_connections': 100}
     cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'machine': 'n2-standard-4', 'disk_gb': 10,
+                       'local_ssds': 2 if a.local_ssd else 0,
                        'link': a.link, 'methods': ['pg_basebackup', 'pgdelta-inplace'],
                        'monitor': {'cloud_metrics': False},
                        'hammerdb': {'snapshot': 'pgd-selftest', 'warehouses': a.warehouses, 'build_vus': 4, 'vus': a.vus,
@@ -274,6 +278,9 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
     hammer._stop(src, PG, '/data/S')
     subprocess.run(f'docker exec -u bench {src.name} tar -C /data -cf - S | docker exec -i -u bench {dst.name} '
                    f'tar -C /data -xf -', shell=True, check=True)
+    if a.local_ssd:  # as on a VM with local SSDs: the restored disk is /snap, and /data starts empty
+        for vm in (src, dst):
+            vm.ssh('sudo mkdir -p /snap && sudo chown bench /snap && mv /data/S /snap/S')
     mon = Monitor(cfg.monitor, psql=f'{gcp.PGBIN}/psql')
     started = time.time()
     facts = hammer.snap_session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
@@ -297,6 +304,11 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
         'the slowdown has a baseline': all((lanes[k]['workload'] or {}).get('before_commits_s') for k in lanes),
         'the old copy was used up in order': list(facts['lanes']) == ['pgdelta-inplace', 'pg_basebackup'],
     }
+    if a.local_ssd:
+        stage = facts.get('stage', {})
+        checks['both VMs copied the whole saved database onto /data'] = (
+            len(stage) == 2 and stage['source']['bytes'] == stage['dest']['bytes'] > 0)
+        print(json.dumps({'stage': stage}))
     for name, ok in checks.items():
         log(f"  {'ok  ' if ok else 'FAIL'} {name}")
     return 0 if all(checks.values()) else 1
