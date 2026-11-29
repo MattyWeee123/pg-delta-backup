@@ -151,6 +151,21 @@ class SnapshotRun(unittest.TestCase):
         hammer._driver_monitor_start(mon, hammer.Driver(vm.ssh, '.'), 'lane', '10.0.0.2')  # no VM: nothing
         self.assertEqual(len(said), 1)
 
+    def test_a_failed_create_still_finds_a_running_vm(self):
+        vm = SimpleNamespace(name='pgd-x-src', zone='us-east1-b')
+        nic = {'networkInterfaces': [{'networkIP': '10.0.0.9'}]}
+        ok = SimpleNamespace(returncode=0, stdout=json.dumps([nic]), stderr='')
+        self.assertEqual(hammer.created_ip(None, vm, ok, log=lambda m: None), '10.0.0.9')
+        failed = SimpleNamespace(returncode=1, stdout='', stderr='ERROR: something went wrong')
+        states = iter(['PROVISIONING', 'RUNNING'])
+        describe = lambda *a, check=True: SimpleNamespace(returncode=0, stdout=json.dumps({**nic, 'status': next(states)}))
+        said = []
+        self.assertEqual(hammer.created_ip(describe, vm, failed, log=said.append, sleep=lambda s: None), '10.0.0.9')
+        self.assertIn('something went wrong', said[0])
+        gone = lambda *a, check=True: SimpleNamespace(returncode=1, stdout='')
+        with self.assertRaises(RuntimeError):
+            hammer.created_ip(gone, vm, failed, log=lambda m: None)
+
     def test_titles_say_hammerdb(self):
         from bench import runner
         cfg = config.load({**SNAP, 'local_ssds': 16})

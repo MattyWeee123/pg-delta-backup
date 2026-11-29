@@ -1100,6 +1100,26 @@ def check_snapshot(name, cfg, gcloud) -> dict:
             'storage_bytes': int(info.get('storageBytes', 0))}
 
 
+def created_ip(gcloud, vm, out, log=print, tries=60, wait=10.0, sleep=time.sleep) -> str:
+    """The new VM's internal address, from `gcloud compute instances create`'s result `out`. When gcloud failed,
+    Google may still have made the VM (seen November 29: the source VM ran, its create said it failed, and the
+    run's cleanup didn't know of it): its error is logged, and a VM that is running anyway is used."""
+    if out.returncode == 0:
+        return json.loads(out.stdout)[0]['networkInterfaces'][0]['networkIP']
+    said = (out.stderr or '').strip()
+    log(f'  {vm.name}: gcloud said: {said[-800:]}')
+    for _ in range(tries):
+        got = gcloud('compute', 'instances', 'describe', vm.name, '--zone', vm.zone, '--format=json', check=False)
+        if got.returncode:
+            break
+        info = json.loads(got.stdout)
+        if info.get('status') == 'RUNNING':
+            log(f'  {vm.name} is running anyway; going on')
+            return info['networkInterfaces'][0]['networkIP']
+        sleep(wait)
+    raise RuntimeError(f'{vm.name}: creating the VM failed: {said[-800:]}')
+
+
 def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None) -> dict:
     """Create the three VMs, install, run the session, always delete them, then the analysis."""
     from bench import gcp
@@ -1119,14 +1139,14 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
 
     def create(vm, machine, data_disk):
         disk = disk_args(cfg, vm.name) if data_disk else []
+        with lock:  # counted before it exists: a create that fails on this side may still finish on Google's
+            created.append(vm)
         out = gcp.gcloud('compute', 'instances', 'create', vm.name, '--zone', vm.zone, '--machine-type', machine,
                          '--image-family', gcp.IMAGE[0], '--image-project', gcp.IMAGE[1],
                          '--boot-disk-size', f'{cost.BOOT_GB if data_disk else 50}GB', '--boot-disk-type', 'pd-balanced',
                          *disk, *(['--min-cpu-platform', cfg.cpu_platform] if cfg.cpu_platform else []),
-                         '--labels', labels, '--format=json')
-        with lock:
-            created.append(vm)
-        vm.ip = json.loads(out.stdout)[0]['networkInterfaces'][0]['networkIP']
+                         '--labels', labels, '--format=json', check=False)
+        vm.ip = created_ip(gcp.gcloud, vm, out, log)
 
     try:
         if snap:
