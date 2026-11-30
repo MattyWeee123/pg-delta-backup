@@ -291,14 +291,39 @@ class _Job:
     digest: object = None
 
 
+class _Unhashed:
+    """The stand-in tree of a live source's WAL or history file with no basis: hashed once, as it is sent.
+
+    Such a file is sent whole, so hashing it to plan its pages (and again as it is sent, to compare) did the
+    work twice; its digest is made of the leaves hashed as it is sent (pgdelta.live.composite_digest, every page
+    replaced). It is vetted before it is read as a planned one is (pgdelta.live.Reader.vet), and after it is sent it
+    must still be the same file at the same size (Reader.check_same)."""
+
+    def __init__(self, size, block, node_blocks):
+        self.size, self.block, self.node_blocks = size, block, node_blocks
+        self.page_count = -(-size // block)
+        self.node_count = node_count(size, block, node_blocks)
+        self.node_blob = bytes(self.node_count * DIGEST_SIZE)
+        self.digest = None
+
+    def leaf(self, page):
+        return None
+
+
 class _ReadAhead:
     """--read-ahead (with --hash-ahead): the runs a file sends, read on `threads` threads in sending order, up to
     READ_AHEAD_BYTES ahead of the sending thread, so that the source's reads overlap the sending and the receiver's
     writes instead of alternating with them (EXP-64b, EXP-91). `runs` lists (file index, entry, first page, page
-    count, bytes) in the order they are sent."""
+    count, bytes) in the order they are sent.
 
-    def __init__(self, reader, runs, threads, window, block):
+    With a `hasher` (a live source), each thread also hashes the run it read, page by page, and next() gives
+    (bytes, [leaf digest per page]): the sending thread compares them with the planned leaves instead of hashing
+    every page it sends itself, which held a live copy to one core's hashing (the 500 GB run of November 30: 68% of
+    the sending thread's samples in Hasher.leaf)."""
+
+    def __init__(self, reader, runs, threads, window, block, hasher=None):
         self.reader, self.runs, self.block, self.window = reader, iter(runs), block, window
+        self.hasher = hasher
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix='pgdelta-read')
         self.pending, self.handles, self.inflight, self.exhausted = deque(), {}, 0, False
         self.wait_seconds, self.reads = 0.0, 0
@@ -318,12 +343,20 @@ class _ReadAhead:
             handle = self.handles.get(index)
             if handle is None:
                 handle = self.handles[index] = self.reader.open(entry)
-            future = self.pool.submit(handle.read, first * self.block, length)
+            future = self.pool.submit(self._read, handle, first, length)
             self.pending.append((index, first, count, length, future))
             self.inflight += length
 
+    def _read(self, handle, first, length):
+        data = handle.read(first * self.block, length)
+        if self.hasher is None:
+            return data
+        view, block, leaf = memoryview(data), self.block, self.hasher.leaf
+        return data, [leaf(view[at:at + block]) for at in range(0, len(data), block)]
+
     def next(self, index, first):
-        """The next run's bytes; it must be file `index`'s run starting at page `first`."""
+        """The next run's bytes (with a hasher: and their leaf digests); it must be file `index`'s run starting at
+        page `first`."""
         if not self.pending:
             raise TransferError('read-ahead ran out of runs')
         run_index, run_first, _, length, future = self.pending.popleft()
@@ -878,6 +911,12 @@ class _Sender:
         differ. On the planner's thread (--hash-ahead) the leaf requests go into `requests`, for the sending thread
         to send, and the wait for B's digests is quiet."""
         started = time.perf_counter()
+        if self.reader is not None and entry.path in self.reader.strict and self.basis_sizes.get(index) is None:
+            # A live source's WAL or history file, sent whole: hashed once, as it is sent (_Unhashed).
+            self.reader.vet(entry)
+            job = _Job(index, entry.path, _Unhashed(entry.size, self.block, self.node_blocks), None, entry=entry)
+            job.plan.whole = list(range(job.tree.node_count))
+            return job
         try:
             if self.reader is not None:  # live: always entry.size bytes (pgdelta.live.Reader)
                 tree = self.reader.hash(entry)
@@ -938,7 +977,7 @@ class _Sender:
             runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
                     for first, count in matching.runs(pages, self.max_run)]
             ahead = _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead,
-                               READ_AHEAD_BYTES, self.block)
+                               READ_AHEAD_BYTES, self.block, hasher=self.hasher if self.reader is not None else None)
         self.ahead_now = ahead
         try:
             if self.reader is not None:
@@ -1012,7 +1051,8 @@ class _Sender:
         all: a page of it that differs fails the run.
         """
         sent, changed, tree, block = 0, {}, job.tree, self.block
-        strict = job.path in self.reader.strict
+        once = isinstance(tree, _Unhashed)
+        strict = job.path in self.reader.strict and not once
         try:
             handle = self.reader.open(job.entry)
         except OSError as exc:
@@ -1022,12 +1062,15 @@ class _Sender:
                 offset = first * block
                 length = min(count * block, tree.size - offset)
                 try:
-                    data = handle.read(offset, length) if ahead is None else ahead.next(job.index, first)
+                    if ahead is None:
+                        data = handle.read(offset, length)
+                        view = memoryview(data)
+                        leaves = [self.hasher.leaf(view[at:at + block]) for at in range(0, len(data), block)]
+                    else:
+                        data, leaves = ahead.next(job.index, first)
                 except OSError as exc:
                     raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
-                view = memoryview(data)
-                for page in range(first, first + count):
-                    leaf = self.hasher.leaf(view[(page - first) * block:(page - first + 1) * block])
+                for page, leaf in zip(range(first, first + count), leaves):
                     if leaf != tree.leaf(page):
                         if strict:
                             raise VerificationError(f'{job.path} changed after it was hashed (page {page}): WAL '
@@ -1040,7 +1083,11 @@ class _Sender:
             self._drain_runs()
         finally:
             handle.close()
-        if changed:
+        if once:
+            self.reader.check_same(job.entry)
+            self.reader.counts['files_hashed_once'] += 1
+            job.digest = live.composite_digest(tree, self.hasher, changed)
+        elif changed:
             self.reader.counts['pages_changed_after_hash'] += len(changed)
             job.digest = live.composite_digest(tree, self.hasher, changed)
         return sent

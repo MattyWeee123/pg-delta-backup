@@ -48,8 +48,10 @@ Files that change while they are read (Reader):
   sent, as sent, and the pages left from B, as hashed. The receiver
   verifies every output file against it, as for any source.
 - The WAL segments, history files and backup_label must not change: a
-  change of size or of file (inode) fails the run, and so does a page
-  whose bytes differ, when it is sent, from what was hashed. Each
+  change of size or of file (inode) fails the run. A WAL or history file
+  with no basis is read and hashed once, as it is sent (pgdelta.sender
+  ._Unhashed); one with a basis is hashed to plan it, and then a page whose
+  bytes differ, when it is sent, from what was hashed fails the run. Each
   segment's first page header must give its own address, the system
   identifier and the segment size, and the last segment's page holding
   the stop LSN must be on disk with its own address. (pg_backup_stop
@@ -816,7 +818,7 @@ class Reader:
         self.strict = {}  # path: a check of its open file, or None
         self.identities = {}  # strict path: (st_dev, st_ino) when hashed
         self.counts = dict.fromkeys(('files_vanished', 'files_shrunk', 'files_grew', 'pages_changed_after_hash',
-                                     'control_file_reads'), 0)
+                                     'control_file_reads', 'files_hashed_once'), 0)
 
     def pin(self, path, data):
         self.pinned[path] = bytes(data)
@@ -841,6 +843,35 @@ class Reader:
 
     def open(self, entry):
         return _Handle(self, entry)
+
+    def vet(self, entry):
+        """A strict file hashed once, as it is sent (pgdelta.sender._Unhashed): the checks _hash_strict makes before
+        reading it (its size, and its check, such as a WAL segment's first page header), and its identity kept, so
+        that every handle opened to send it must find the same file."""
+        path = self.wal_root / entry.path
+        try:
+            fd = open_regular(path)
+        except FileNotFoundError:
+            raise VerificationError(f'{entry.path} disappeared before it was sent') from None
+        try:
+            info = os.fstat(fd)
+            if info.st_size != entry.size:
+                raise VerificationError(f'{entry.path} changed size ({entry.size} -> {info.st_size} bytes)')
+            check = self.strict[entry.path]
+            if check is not None:
+                check(fd)
+            self.identities[entry.path] = (info.st_dev, info.st_ino)
+        finally:
+            os.close(fd)
+
+    def check_same(self, entry):
+        """After a strict file hashed once was sent: still the same file, at the same size."""
+        try:
+            info = os.stat(self.wal_root / entry.path)
+        except FileNotFoundError:
+            raise VerificationError(f'{entry.path} disappeared while it was sent') from None
+        if (info.st_dev, info.st_ino) != self.identities.get(entry.path) or info.st_size != entry.size:
+            raise VerificationError(f'{entry.path} was replaced or changed size while it was sent')
 
     def _tree(self, size, parts):
         nodes = b''.join(digest for digest, _ in parts)

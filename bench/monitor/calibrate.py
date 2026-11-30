@@ -93,10 +93,10 @@ def ping(peer, count=20):
     return dict(zip(('min_ms', 'avg_ms', 'max_ms', 'mdev_ms'), map(float, found.groups()))) if found else None
 
 
-def _hash_for(seconds):
+def _hash_for(seconds, algorithm='blake2b'):
     sys.path.insert(0, str(REPO))
     from pgdelta.hashing import Hasher, new_key
-    hasher, page = Hasher(new_key()), os.urandom(PAGE)
+    hasher, page = Hasher(new_key(), algorithm), os.urandom(PAGE)
     pages, deadline = 0, time.perf_counter() + seconds
     while time.perf_counter() < deadline:
         for _ in range(256):
@@ -110,7 +110,13 @@ def hashing(seconds):
     workers = os.cpu_count() or 1
     with multiprocessing.get_context('spawn').Pool(workers) as pool:
         total = sum(pool.map(_hash_for, [seconds] * workers)) * PAGE / seconds / 1e6
-    return {'one_core_mb_s': round(one), 'all_cores_mb_s': round(total), 'cores': workers}
+    # One core of each other algorithm pgdelta can use here (--hash): BLAKE2b's figures above stay the reference.
+    sys.path.insert(0, str(REPO))
+    from pgdelta.hashing import ALGORITHMS, usable
+    others = {algorithm: round(_hash_for(seconds, algorithm) * PAGE / seconds / 1e6)
+              for algorithm in ALGORITHMS if algorithm != 'blake2b' and usable(algorithm)}
+    return {'one_core_mb_s': round(one), 'all_cores_mb_s': round(total), 'cores': workers,
+            'one_core_mb_s_by_algorithm': {'blake2b': round(one), **others}}
 
 
 def pipeline(source, basis, pg_controldata, out_dir):

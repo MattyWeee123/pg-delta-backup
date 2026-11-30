@@ -610,11 +610,12 @@ class StubServerTestCase(unittest.TestCase):
                  ('pg_drop_replication_slot', 'drop slot'))
         return [next(name for key, name in names if key in sql) for sql in self.statements()]
 
-    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, **extra_env):
+    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, sender_options=None, **extra_env):
         basis = basis or self.root / 'B'
         if not basis.exists():
             write_tree(basis, {'PG_VERSION': b'17\n', CONTROL_FILE: control_file(9)})
         options = {'checkpoint': checkpoint} if checkpoint else {}
+        options.update(sender_options or {})
         with self.env(**extra_env):
             return transfer(self.datadir, basis, None if in_place else (output or self.root / 'O'),
                             source_kind='live', pg_controldata=self.stub, pg_conn='host=stub user=u password=pw',
@@ -651,6 +652,8 @@ class StubSessionTests(StubServerTestCase):
                           'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 4,
                           'read_before_start': False})
         self.assertEqual(info['pg_conn'], 'host=stub user=u password=***')
+        self.assertEqual(info['files_hashed_once'], 3)  # the two WAL segments and the history file
+        self.assertEqual(info['pages_changed_after_hash'], 0)
         self.assertEqual(info['cleanup'], 'finished: slot dropped, session closed')
         self.assertLessEqual(info['start_requested_utc'], info['started_utc'])
         self.assertLessEqual(info['started_utc'], info['stop_requested_utc'])
@@ -667,6 +670,20 @@ class StubSessionTests(StubServerTestCase):
         self.assert_holds_the_live_copy(self.root / 'O')
         self.assert_live_stats(outcome.sender)
         self.assertEqual(outcome.receiver['appended_files'], 4)
+        settle(self)
+
+    def test_new_copy_hashing_ahead_on_read_threads_with_sha256(self):
+        # --hash-ahead with --read-ahead: the pages sent are hashed on the read-ahead threads, not the sending one.
+        for algorithm in ('blake2b', 'sha256'):
+            with self.subTest(algorithm=algorithm):
+                output = self.root / f'O-{algorithm}'
+                outcome = self.run_live(output=output, sender_options={'hash_ahead': 1 << 30, 'read_ahead': 3,
+                                                                      'hash_algorithm': algorithm})
+                self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
+                self.assert_holds_the_live_copy(output)
+                self.assert_live_stats(outcome.sender)
+                self.assertEqual(outcome.sender['hash'], algorithm)
+                self.log.unlink()
         settle(self)
 
     def test_in_place_the_commit_comes_after_the_wal_and_backup_label(self):
@@ -773,22 +790,23 @@ class StubSessionTests(StubServerTestCase):
         self.assertEqual(self.statements(), [])
         settle(self)
 
-    def test_wal_that_changes_after_it_was_hashed_fails_the_run(self):
-        real = live.Reader._hash_strict
+    def test_wal_replaced_after_it_was_vetted_fails_the_run(self):
+        # WAL is hashed once, as it is sent (pgdelta.sender._Unhashed): a segment replaced by another file after it
+        # was vetted, as a recycled one would be, fails the run.
+        real = live.Reader.vet
         target = f'pg_wal/{SEGMENTS[0]}'
 
-        def hash_then_change(reader, entry):
-            tree = real(reader, entry)
-            if entry.path == target:  # rewritten in place (same file, same size), as a recycled segment would be
-                with open(reader.wal_root / entry.path, 'r+b') as stream:
-                    stream.seek(300000)
-                    stream.write(b'\xde\xad\xbe\xef' * 1024)
-            return tree
-
-        with mock.patch.object(live.Reader, '_hash_strict', hash_then_change):
+        def vet_then_replace(reader, entry):
+            real(reader, entry)
+            if entry.path == target:
+                path = reader.wal_root / entry.path
+                data = path.read_bytes()
+                os.unlink(path)
+                path.write_bytes(data)
+        with mock.patch.object(live.Reader, 'vet', vet_then_replace):
             outcome = self.run_live()
         self.assertIsInstance(outcome.sender_error, VerificationError)
-        self.assertIn(f'{target} changed after it was hashed', str(outcome.sender_error))
+        self.assertIn(f'{target} was replaced or changed size', str(outcome.sender_error))
         self.assertFalse(os.path.lexists(self.root / 'O'))
         self.assertEqual(self.kinds()[-1], 'drop slot')
         settle(self)

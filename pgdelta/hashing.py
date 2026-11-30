@@ -1,4 +1,4 @@
-"""Keyed digests for pages (leaves), 1 MiB nodes and whole files: BLAKE2b, or BLAKE3 if asked for.
+"""Keyed digests for pages (leaves), 1 MiB nodes and whole files: BLAKE2b, or BLAKE3 or SHA-256 if asked for.
 
 The key is random per session, so page contents chosen by a database user
 cannot be crafted in advance to collide. Each level has its own BLAKE2b
@@ -6,10 +6,15 @@ personalization, so a leaf digest can never be confused with a node digest.
 BLAKE3 (EXP-29: 4.8 times BLAKE2b's pages per core on the x86 VMs) has no
 personalization: each level gets its own key instead, derived from the
 session key in BLAKE3's key-derivation mode. It needs the blake3 package.
+SHA-256 (--hash sha256) is HMAC-SHA256 truncated to DIGEST_SIZE bytes, each
+level with its own key, HMAC-SHA256(session key, the level's context): on
+CPUs with SHA instructions (x86 SHA-NI, as on Ice Lake; ARMv8) OpenSSL hashes
+it faster than BLAKE2b.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 
 BLOCK = 8192
@@ -26,10 +31,12 @@ FILES_PERSON = b'pgdelta-files'
 SUB_BLOCK = 512
 SUB_DIGEST_SIZE = 8
 SUB_PERSON = b'pgdelta-subblock'
-ALGORITHMS = ('blake2b', 'blake3')
+ALGORITHMS = ('blake2b', 'blake3', 'sha256')
 DEFAULT_ALGORITHM = 'blake2b'
 BLAKE3_CONTEXTS = ('pgdelta 2026-10-25 leaf digest key', 'pgdelta 2026-10-25 node digest key',
                    'pgdelta 2026-10-25 file digest key')
+SHA256_CONTEXTS = (b'pgdelta 2026-11-30 sha256 leaf digest key', b'pgdelta 2026-11-30 sha256 node digest key',
+                   b'pgdelta 2026-11-30 sha256 file digest key')
 
 
 def usable(algorithm):
@@ -71,7 +78,11 @@ class Hasher:
         # A process hash pool checks that its workers use this key and algorithm.
         self.key, self.algorithm = bytes(key), algorithm
         self._blake3 = algorithm == 'blake3'
-        if self._blake3:
+        self._sha256 = algorithm == 'sha256'
+        if self._sha256:
+            self._leaf, self._node, self._file = (
+                hmac.new(hmac.digest(self.key, context, 'sha256'), digestmod='sha256') for context in SHA256_CONTEXTS)
+        elif self._blake3:
             blake3 = blake3_module()
             self._leaf, self._node, self._file = (
                 blake3.blake3(key=blake3.blake3(self.key, derive_key_context=context).digest())
@@ -83,6 +94,8 @@ class Hasher:
         self._sub = hashlib.blake2b(key=key, person=SUB_PERSON, digest_size=SUB_DIGEST_SIZE)
 
     def _digest(self, state):
+        if self._sha256:
+            return state.digest()[:DIGEST_SIZE]
         return state.digest(length=DIGEST_SIZE) if self._blake3 else state.digest()
 
     def leaf(self, page):

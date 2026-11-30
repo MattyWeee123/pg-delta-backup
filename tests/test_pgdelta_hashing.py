@@ -200,11 +200,58 @@ class Blake3Tests(unittest.TestCase):
         self.assertNotEqual(serial.digest, hash_file(Path(__file__), KEY).digest)
 
 
+class Sha256Tests(unittest.TestCase):
+    """--hash sha256: HMAC-SHA256 truncated to DIGEST_SIZE, each level keyed by HMAC-SHA256(session key, context)."""
+
+    def reference(self, level, payload, key=KEY):
+        import hashlib
+        import hmac
+        from pgdelta.hashing import SHA256_CONTEXTS
+        derived = hmac.new(key, SHA256_CONTEXTS[level], hashlib.sha256).digest()
+        return hmac.new(derived, payload, hashlib.sha256).digest()[:DIGEST_SIZE]
+
+    def test_digests_match_hmac_sha256_itself(self):
+        hasher, page = Hasher(KEY, 'sha256'), os.urandom(BLOCK)
+        self.assertEqual(hasher.algorithm, 'sha256')
+        self.assertEqual(hasher.leaf(page), self.reference(0, page))
+        self.assertEqual(hasher.node(page[:64]), self.reference(1, page[:64]))
+        self.assertEqual(hasher.file(5, page[:32]), self.reference(2, (5).to_bytes(8, 'big') + page[:32]))
+        self.assertEqual(len(hasher.leaf(page)), DIGEST_SIZE)
+
+    def test_levels_keys_and_algorithms_are_separated(self):
+        page = b'\x00' * 32
+        sha = Hasher(KEY, 'sha256')
+        self.assertEqual(len({sha.leaf(page), sha.node(page), sha.file(0, page)}), 3)
+        self.assertNotEqual(sha.leaf(page), Hasher(OTHER_KEY, 'sha256').leaf(page))
+        self.assertNotEqual(sha.leaf(page), Hasher(KEY, 'blake2b').leaf(page))
+
+    def test_reused_states_do_not_leak_between_calls(self):
+        hasher = Hasher(KEY, 'sha256')
+        first = hasher.leaf(b'a' * BLOCK)
+        hasher.leaf(b'b' * BLOCK)
+        self.assertEqual(hasher.leaf(b'a' * BLOCK), first)
+
+    def test_the_tree_is_the_same_on_one_job_and_on_worker_processes(self):
+        from pgdelta.tree import HashPool
+        data = os.urandom(3 * MIB + 5 * BLOCK)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'f'
+            path.write_bytes(data)
+            hasher = Hasher(KEY, 'sha256')
+            serial = hash_file(path, None, keep_leaves=True, hasher=hasher)
+            pool = HashPool(2, key=KEY, algorithm='sha256')
+            try:
+                parallel = hash_file(path, None, keep_leaves=True, hasher=hasher, pool=pool)
+            finally:
+                pool.close()
+        self.assertEqual(parallel.digest, serial.digest)
+
+
 class AlgorithmTests(unittest.TestCase):
     def test_unknown_algorithm_is_refused(self):
-        self.assertEqual(ALGORITHMS, ('blake2b', 'blake3'))
+        self.assertEqual(ALGORITHMS, ('blake2b', 'blake3', 'sha256'))
         with self.assertRaises(ValueError):
-            Hasher(KEY, 'sha256')
+            Hasher(KEY, 'sha512')
 
     def test_default_is_blake2b(self):
         self.assertEqual(Hasher(KEY).algorithm, 'blake2b')
