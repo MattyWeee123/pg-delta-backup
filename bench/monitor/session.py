@@ -29,6 +29,9 @@ OPTIONS = {'enabled': True,         # everything below; off: only the 0.1 s gaug
            'verify_backup': False,  # time pg_verifybackup after each pg_basebackup copy, separately
            'cloud_metrics': True}   # Google's per-minute disk, CPU and network metrics, after the run
 PERF_HZ, PYSPY_HZ = 49, 49  # py-spy at 99 Hz cost about a fifth of a vCPU in the smoke test
+# Map entries for the off-CPU trace: bpftrace's default (4096) overflowed on Dec 1, with the native reader
+# threads and the hash workers all named python3. Both spellings, for older and newer bpftrace.
+OFFCPU_MAP_KEYS = 1 << 20
 # The device behind /data; a bind mount or volume prints as '/dev/vdb1[/path]', so the bracket goes.
 DATA_DEVICE = "$(basename \"$(realpath \"$(findmnt -no SOURCE /data | sed 's/\\[.*//')\")\")"
 # python3 is a pgdelta main thread (or a hashing process); pgdelta-* its other threads (pgdelta.threadnames).
@@ -89,7 +92,8 @@ class Monitor:
         if self.opts['offcpu']:
             comms = ' '.join(f'--comm {shlex.quote(c)}' for c in self.offcpu_comms)  # 'pgdelta-*' unglobbed
             cmd += [f'python3 {CODE}/collapse.py offcpu-script {comms} > {d}/offcpu.bt',
-                    f'sudo nohup bpftrace -o {d}/offcpu-{role}.txt {d}/offcpu.bt > {d}/bpftrace.log 2>&1 < /dev/null &',
+                    f'sudo env BPFTRACE_MAX_MAP_KEYS={OFFCPU_MAP_KEYS} BPFTRACE_MAP_KEYS_MAX={OFFCPU_MAP_KEYS} nohup bpftrace '
+                    f'-o {d}/offcpu-{role}.txt {d}/offcpu.bt > {d}/bpftrace.log 2>&1 < /dev/null &',
                     f'echo $! > {d}/bpftrace.pid',
                     # bpftrace compiles its program first (seconds of CPU): the copy waits until it is attached.
                     f'for i in $(seq 120); do grep -q Attaching {d}/bpftrace.log {d}/offcpu-{role}.txt 2>/dev/null '
