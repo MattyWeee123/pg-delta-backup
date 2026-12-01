@@ -326,10 +326,15 @@ class _ReadAhead:
     """--read-ahead (with --hash-ahead): the runs a file sends, read on `threads` threads in sending order, up to
     READ_AHEAD_BYTES ahead of the sending thread, so that the source's reads overlap the sending and the receiver's
     writes instead of alternating with them (EXP-64b, EXP-91). `runs` lists (file index, entry, first page, page
-    count, bytes) in the order they are sent."""
+    count, bytes) in the order they are sent.
 
-    def __init__(self, reader, runs, threads, window, block):
+    `checker(path, handle, first, data)`, when given, runs on the thread that read the run, right after reading it,
+    and next() then gives what it returns: _Sender._page_check, pg_basebackup's page checksums (December 1: the
+    reading threads were idle 91% of the 50 GB run while the sending thread spent 24 s in those checks)."""
+
+    def __init__(self, reader, runs, threads, window, block, checker=None):
         self.reader, self.queue, self.block, self.window = reader, deque(runs), block, window
+        self.checker = checker
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix='pgdelta-read')
         self.pending, self.handles, self.inflight = deque(), {}, 0
         self.wait_seconds, self.reads = 0.0, 0
@@ -350,12 +355,13 @@ class _ReadAhead:
             handle = self.handles.get(index)
             if handle is None:
                 handle = self.handles[index] = self.reader.open(entry)
-            future = self.pool.submit(self._read, handle, first, length)
+            future = self.pool.submit(self._read, handle, entry.path, first, length)
             self.pending.append((index, first, count, length, future))
             self.inflight += length
 
-    def _read(self, handle, first, length):
-        return handle.read(first * self.block, length)
+    def _read(self, handle, path, first, length):
+        data = handle.read(first * self.block, length)
+        return data if self.checker is None else self.checker(path, handle, first, data)
 
     def next(self, index, first):
         """The next run's bytes; it must be file `index`'s run starting at
@@ -862,7 +868,7 @@ class _Sender:
             self.planner, finished = _Planner(self, entries, first_index, self.hash_ahead), False
             if self.read_ahead and not self.subpage_used:
                 self.shared_ahead = _ReadAhead(self.reader or _FileReader(self._source_file), [], self.read_ahead,
-                                               READ_AHEAD_BYTES, self.block)
+                                               READ_AHEAD_BYTES, self.block, checker=self._checker())
             try:
                 for _ in range(len(entries)):
                     if self.prepared is not None:
@@ -1092,7 +1098,11 @@ class _Sender:
             self.shared_ahead.add(runs)
             return self.shared_ahead
         return _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead, READ_AHEAD_BYTES,
-                          self.block)
+                          self.block, checker=self._checker())
+
+    def _checker(self):
+        """The check the reading threads run on each run they read: page checksums, for a live source that has them."""
+        return self._page_check if self.checksum_library is not None and self.reader is not None else None
 
     def _job_pages(self, job):
         """(sorted pages of `job` to send, B's old blocks or None): B's leaf digests waited for and compared."""
@@ -1176,9 +1186,16 @@ class _Sender:
                 offset = first * block
                 length = min(count * block, tree.size - offset)
                 try:
-                    data = handle.read(offset, length) if ahead is None else ahead.next(job.index, first)
-                    if self.checksum_library is not None and not once:
-                        data = self._check_pages(job.path, handle, first, data)
+                    if ahead is None:
+                        data = handle.read(offset, length)
+                        if self.checksum_library is not None and not once:
+                            data, check = self._page_check(job.path, handle, first, data)
+                            self._add_check(check)
+                    else:
+                        data = ahead.next(job.index, first)
+                        if ahead.checker is not None:  # checked on the thread that read it
+                            data, check = data
+                            self._add_check(check)
                 except OSError as exc:
                     raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
                 self.inbox.check()
@@ -1211,34 +1228,40 @@ class _Sender:
             self.blocks_per_segment = identity.get('blocks_per_segment') or RELSEG_BLOCKS
             self.checksums['checked'] = True
 
-    def _check_pages(self, path, handle, first, data):
-        """A run's pages checked as pg_basebackup checks them: not a new page, nor one whose LSN is at or past the
-        backup's start (WAL replay restores those); a page that fails is read again once and checked again. The
-        run is sent with whatever was read last; a page that fails twice is counted (the copy fails at the end)."""
+    def _page_check(self, path, handle, first, data):
+        """(data, (checked, skipped, [[path, block] failed twice])): a run's pages checked as pg_basebackup checks
+        them, on whichever thread read the run: not a new page, nor one whose LSN is at or past the backup's start
+        (WAL replay restores those); a page that fails is read again once and checked again, and the run is sent
+        with whatever was read last. It writes nothing shared: the sending thread adds the result (_add_check)."""
         segment = _checksum_segment(path)
         block = self.block
         whole = len(data) - len(data) % block
         if segment is None or not whole:
-            return data
-        base, counts = segment * self.blocks_per_segment + first, self.checksums
+            return data, (0, 0, [])
+        base = segment * self.blocks_per_segment + first
         pages = data if whole == len(data) else data[:whole]
         failures, bad, skipped = native.checksum_pages(self.checksum_library, pages, base, self.live.start_lsn,
                                                        max_bad=whole // block)
-        counts['pages_checked'] += whole // block - skipped
-        counts['pages_skipped'] += skipped
         if not failures:
-            return data
-        data = bytearray(data)
+            return data, (whole // block - skipped, skipped, [])
+        data, failed = bytearray(data), []
         for index in bad:
             page = handle.read((first + index) * block, block)
             again, _, _ = native.checksum_pages(self.checksum_library, page, base + index, self.live.start_lsn,
                                                 max_bad=1)
             data[index * block:(index + 1) * block] = page
             if again:
-                counts['failures'] += 1
-                if len(counts['first_failures']) < CHECKSUM_FAILURES_SHOWN:
-                    counts['first_failures'].append([path, base + index])
-        return bytes(data)
+                failed.append([path, base + index])
+        return bytes(data), (whole // block - skipped, skipped, failed)
+
+    def _add_check(self, check):
+        checked, skipped, failed = check
+        counts = self.checksums
+        counts['pages_checked'] += checked
+        counts['pages_skipped'] += skipped
+        counts['failures'] += len(failed)
+        room = CHECKSUM_FAILURES_SHOWN - len(counts['first_failures'])
+        counts['first_failures'] += failed[:max(0, room)]
 
     def _send_run(self, index, first, data, old=None):
         """One run of pages: PAGE_DATA at once, or, with compression accepted, queued for the compressing pool.
