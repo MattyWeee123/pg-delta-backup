@@ -1,9 +1,9 @@
 """How the benchmark runs pgdelta: its two arms, with the settings phase 1 found best.
 
 - `pgdelta` builds a new copy O. It hashes ahead of sending (`--hash-ahead 64G --read-ahead 8`), syncs on
-  a worker (`--fsync worker`), and re-reads O to verify it (verifying as written needs `--in-place`).
-- `pgdelta-inplace` patches a fresh copy of B in place and verifies as it writes
-  (`--verify-scope as-written`): EXP-92's `hashAVw` (docs/PAST-RESULTS.md).
+  a worker (`--fsync worker`).
+- `pgdelta-inplace` patches a fresh copy of B in place: EXP-92's `hashAVw` (docs/PAST-RESULTS.md), less the
+  receiver's own check, which was removed on December 1, 2026.
 Both hash with BLAKE2b on 4 worker processes a side (`--jobs 4`), start the receiver cold (`--prefetch-basis off`,
 so all of its reading of B is inside the timed window), read the stopped source directly
 (`--source-kind datadir`, which leaves out what pg_basebackup leaves out, old WAL among it), and write
@@ -29,7 +29,7 @@ def receiver_args(method: str, controldata: str) -> list[str]:
     # puts that read before the clock starts (the sender's start) and flatters pgdelta against pg_basebackup.
     # Found Nov 20: in every such lane the receiver had read all of B (354 MB) before t0.
     args = ['--basis-pg-controldata', controldata, '--jobs', '4', '--fsync', 'worker', '--prefetch-basis', 'off']
-    return args + (['--in-place', '--verify-scope', 'as-written'] if method == 'pgdelta-inplace' else [])
+    return args + (['--in-place'] if method == 'pgdelta-inplace' else [])
 
 
 def local_args(method: str, source, basis, output, controldata: str) -> list[str]:

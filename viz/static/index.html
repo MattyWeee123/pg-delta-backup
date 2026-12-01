@@ -63,6 +63,11 @@ svg { width: 100%; height: auto; display: block; }
 .steprow.failed { color: var(--hot); }
 .steprow .how { grid-column: 2 / 4; font-size: 11px; margin-top: -2px; }
 summary { cursor: pointer; }
+.live { background: var(--card); border: 1px solid var(--rule); border-radius: 12px; padding: 12px 16px; display: grid; gap: 6px; margin-top: 10px; font: 12px var(--mono); color: var(--muted); }
+.live b { color: var(--ink); font: 600 14px var(--mono); }
+.live .row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.live .big { color: var(--ink); font-weight: 600; }
+.live svg { color: var(--data); }
 @media (max-width: 560px) { .g { grid-template-columns: 8.5em 1fr 5.5em; } .timer { font-size: 1.5rem; } }
 </style>
 </head>
@@ -77,6 +82,7 @@ summary { cursor: pointer; }
     <select id="speed" aria-label="Speed">
       <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
       <option value="2">2×</option><option value="5">5×</option><option value="10">10×</option>
+      <option value="30">30×</option><option value="60">60×</option><option value="100">100×</option>
     </select>
   </header>
   <div class="chips" id="chips"></div>
@@ -84,6 +90,11 @@ summary { cursor: pointer; }
     <div class="prog-head"><span class="eta" id="eta"></span><span class="eta-sub" id="eta-sub"></span><span class="eta-sub" id="eta-cost"></span></div>
     <div class="segs" id="segs" role="img" aria-label="the run's steps"></div>
     <details id="steps-box" open><summary class="eta-sub" id="steps-sum">steps</summary><div class="steps" id="steps"></div></details>
+  </section>
+  <section class="live" id="live" hidden aria-live="off">
+    <div class="row"><b id="live-phase"></b><span id="live-when"></span></div>
+    <div class="row" id="live-orders"></div>
+    <div class="row" id="live-meter"></div>
   </section>
   <div id="lanes"></div>
   <div class="legend">
@@ -121,7 +132,7 @@ function laneSvg(i) {
 function build() {
   const box = $('lanes'); box.innerHTML = '';
   if (!run) { box.innerHTML = '<div class="empty">No runs yet. Start one with <a href="/launch">New run →</a></div>'; return; }
-  const meta = run.meta; $('title').textContent = meta.title || meta.name; document.title = 'pgdelta race';
+  const meta = run.meta; $('title').textContent = shown(meta.title || meta.name); document.title = 'pgdelta race';
   const chips = [];
   if (typeof meta.setup === 'string') { if (meta.setup) chips.push(meta.setup); }
   else for (const [k, v] of Object.entries(meta.setup || {})) chips.push(`${k}: ${v}`);
@@ -130,7 +141,7 @@ function build() {
   if (meta.failed) chips.push(`failed: ${meta.failed}`);
   const pr = meta.publish && meta.publish.url ? `<a class="chip" href="${meta.publish.url}" target="_blank" rel="noopener">pull request ↗</a>` : '';
   $('chips').innerHTML = (meta.finished ? '' : '<span class="chip live">LIVE</span>') + chips.map((c) => `<span class="chip">${c}</span>`).join('') + pr;
-  lanes = meta.lanes.map((l, i) => ({ id: l.id, label: l.label, i, events: run.lanes[l.id] || [], particles: [], acc: 0, qacc: 0, seen: 0, seenWall: 0 }));
+  lanes = meta.lanes.map((l, i) => ({ id: l.id, label: shown(l.label), i, events: run.lanes[l.id] || [], particles: [], acc: 0, qacc: 0, seen: 0, seenWall: 0 }));
   box.innerHTML = lanes.map((l, i) => `<section class="lane" id="lane${i}">
     <div class="lane-head"><h2>${l.label}</h2><span class="badge" id="bd${i}" hidden></span><span class="status" id="st${i}">waiting</span><span class="timer" id="tm${i}">0:00.0</span></div>
     ${laneSvg(i)}<div class="stats" id="sx${i}"></div><div class="gauges" id="gg${i}"></div></section>`).join('');
@@ -154,12 +165,29 @@ function calibrate() {
   bytesPerParticle = maxB / 45; qPerDot = maxQ / 28;
 }
 
+// Shown names: pgdelta, however the run recorded the method (pgdelta-inplace, "pgdelta (in place)").
+const shown = (t) => String(t == null ? '' : t).replace(/pgdelta \(in place\)/g, 'pgdelta').replace(/pgdelta-inplace/g, 'pgdelta');
 const endOf = (l) => { const d = l.events.find((e) => e.kind === 'done'); return d ? d.t : null; };
 const startOf = (l) => l.events.find((e) => e.kind === 'start');
+// Session replay: a finished run with recorded steps replays its whole session, so the steps, the progress bar,
+// the elapsed time and the VMs' cost advance with the replay. The clock is then seconds since the run was created,
+// and each lane starts at its own wall-clock start (its start event's `wall`, else its step's start).
+const session = () => (run && run.meta.finished && run.steps && Array.isArray(run.steps.steps) && run.steps.created
+  && !run.meta.failed ? run.steps : null);
+function laneOffset(l) {
+  const P = session(); if (!P) return 0;
+  const st = startOf(l); if (st && st.wall) return st.wall - P.created;
+  const step = P.steps.find((x) => x.lane === l.id); return step && step.started ? step.started - P.created : 0;
+}
+function replayEnd() {
+  const P = session(), ends = lanes.map((l) => (endOf(l) == null ? null : endOf(l) + laneOffset(l))).filter((x) => x != null);
+  if (P) { const f = P.steps.filter((x) => x.finished).map((x) => x.finished - P.created); return Math.max(0, ...f, ...ends); }
+  return ends.length ? Math.max(...ends) : 0;
+}
 
 function laneTime(l) {
   const end = endOf(l);
-  if (run.meta.finished) return end != null ? Math.min(clock, end) : clock;
+  if (run.meta.finished) { const t = clock - laneOffset(l); return end != null ? Math.min(t, end) : t; }
   if (end != null) return end;     // live: a finished lane shows its final time
   if (!l.events.length) return 0;  // live and not started
   const last = l.events[l.events.length - 1].t;
@@ -205,12 +233,13 @@ function render(dtWall) {
     const fracS = total ? Math.min(1, read / total) : done ? 1 : 0;
     const fracD = done ? 1 : fracS;
     for (const [id, f] of [['sf' + i, fracS], ['df' + i, fracD]]) { const h = 108 * f; const r = $(id); r.setAttribute('height', h); r.setAttribute('y', 129 - h); }
-    $('sl' + i).textContent = total ? `${fmtB(read)} of ${fmtB(total)} read` : '';
+    $('sl' + i).textContent = total ? `${fmtB(read)} read` : '';
     $('dl' + i).textContent = done ? 'published' : started ? 'building' : '';
     // particles
     if (started && !done && (playing || !run.meta.finished)) {
-      l.acc += Math.min(60, rateB / bytesPerParticle) * dtWall;
-      l.qacc += Math.min(30, rateQ / qPerDot) * dtWall;
+      const k = run.meta.finished ? speed : 1;  // a replay at k× carries k seconds of the lane per second
+      l.acc += Math.min(60, k * rateB / bytesPerParticle) * dtWall;
+      l.qacc += Math.min(30, k * rateQ / qPerDot) * dtWall;
       while (l.acc >= 1) { l.particles.push({ x: 0, k: 'd', y: 66 + Math.random() * 16 }); l.acc -= 1; }
       while (l.qacc >= 1) { l.particles.push({ x: 0, k: 'q', y: 70 + Math.random() * 10 }); l.qacc -= 1; }
     }
@@ -223,7 +252,7 @@ function render(dtWall) {
     }).join('');
     // stats
     const parts = [];
-    if (s.bytes_sent != null) parts.push(`${fmtB(s.bytes_sent)} sent` + (total ? ` (${(100 * s.bytes_sent / total).toFixed(1)}% of ${fmtB(total)})` : ''));
+    if (s.bytes_sent != null) parts.push(`${fmtB(s.bytes_sent)} sent`);
     if (s.round_trips != null) parts.push(`${num(Math.round(s.chunks_changed))} changed · ${num(Math.round(s.chunks_same))} unchanged · ${num(Math.round(s.chunks_new))} new · ${num(Math.round(s.round_trips))} round trips`);
     $('sx' + i).textContent = parts.join(' · ');
     // gauges
@@ -240,12 +269,12 @@ function render(dtWall) {
   });
   // badges once every lane has finished
   lanes.forEach((l) => { const b = $('bd' + l.i); b.hidden = true; });
-  if (allDone && clock >= Math.max(...ends)) {
+  if (allDone && lanes.every((l) => laneTime(l) >= endOf(l))) {
     const base = endOf(lanes[0]); const best = Math.min(...ends);
     lanes.forEach((l) => { const e = endOf(l), b = $('bd' + l.i); b.hidden = false;
       b.className = 'badge' + (e === best ? ' win' : ''); b.textContent = (e === best ? 'fastest · ' : '') + (l.i === 0 ? 'baseline' : `${(e / base).toFixed(2)}× of lane 1`); });
   }
-  if (allDone && playing && clock >= Math.max(...ends) + 0.5) { playing = false; $('play').textContent = 'Play'; }
+  if (allDone && playing && clock >= replayEnd() + 0.5) { playing = false; $('play').textContent = 'Play'; }
 }
 
 function laneFraction(id) {  // how much of a lane's data has been read (0..1) and in how long, or null
@@ -267,6 +296,7 @@ function laneFraction(id) {  // how much of a lane's data has been read (0..1) a
 // Time left = the current step's remainder + every step to come.
 function eta() {
   const P = run && run.steps; if (!P || !Array.isArray(P.steps)) return null;
+  if (session()) return replayEta(P);
   const now = nowS(), took = {};
   for (const s of P.steps) if (s.started && s.finished && !s.failed) (took[s.kind] = took[s.kind] || []).push(s.finished - s.started);
   let left = 0;
@@ -303,6 +333,29 @@ function eta() {
   return { rows, left, elapsed, planned, cost };
 }
 
+function replayEta(P) {  // the steps as they stood at the replay clock, with each step's recorded times
+  const end = P.created + replayEnd(), now = Math.min(P.created + clock, end);
+  let left = 0;
+  const rows = P.steps.map((s) => {
+    const r = { s, dur: s.started && s.finished ? s.finished - s.started : s.expect };
+    if (s.skipped) r.state = 'skipped';
+    else if (s.finished && s.finished <= now) r.state = s.failed ? 'failed' : 'done';
+    else if (s.started && s.started <= now) {
+      const el = now - s.started, rem = Math.max(0, (s.finished || now) - now);
+      Object.assign(r, { state: 'current', el, left: rem, frac: el / Math.max(el + rem, 0.001) }); left += rem;
+    } else { r.state = 'pending'; r.left = r.dur; left += r.dur; }
+    return r;
+  });
+  const planned = P.steps.filter((s) => !s.skipped).reduce((a, s) => a + s.expect, 0);
+  let cost = null;
+  const vms = P.steps.find((s) => s.id === 'vms'), del = P.steps.find((s) => s.id === 'delete');
+  if (P.dollars_per_hour && vms && vms.started && now > vms.started) {
+    const until = Math.min(now, del && del.finished ? del.finished : end);
+    cost = { so: P.dollars_per_hour * (until - vms.started) / 3600 };
+  }
+  return { rows, left, elapsed: now - P.created, planned, cost, replaying: now < end };
+}
+
 function renderProgress() {
   const box = $('prog'), m = eta();
   if (!m) { box.hidden = true; return; }
@@ -310,7 +363,10 @@ function renderProgress() {
   const failedRow = m.rows.find((r) => r.state === 'failed');
   if (run.meta.failed) {
     $('eta').innerHTML = '<span style="color:var(--hot)">Failed</span>';
-    $('eta-sub').textContent = `${failedRow ? 'at “' + failedRow.s.label + '” ' : ''}after ${fmtD(m.elapsed)}`;
+    $('eta-sub').textContent = `${failedRow ? 'at “' + shown(failedRow.s.label) + '” ' : ''}after ${fmtD(m.elapsed)}`;
+  } else if (m.replaying) {
+    $('eta').textContent = `${fmtD(m.left)} left`;
+    $('eta-sub').textContent = `${fmtD(m.elapsed)} elapsed (replay)`;
   } else if (run.meta.finished) {
     $('eta').textContent = `Took ${fmtD(m.elapsed)}`;
     $('eta-sub').textContent = `expected ${fmtD(m.planned)} when it started`;
@@ -318,13 +374,13 @@ function renderProgress() {
     const at = new Date((nowS() + m.left - clockOffset) * 1000);
     $('eta').textContent = `${fmtD(m.left)} left`;
     $('eta-sub').textContent = `${fmtD(m.elapsed)} elapsed · done around ${at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
-    document.title = `${fmtD(m.left)} left · ${run.meta.title || run.meta.name}`;
+    document.title = `${fmtD(m.left)} left · ${shown(run.meta.title || run.meta.name)}`;
   }
   const usd = (d) => '$' + d.toFixed(d < 0.1 ? 3 : 2);
-  $('eta-cost').textContent = m.cost ? `VMs: ${usd(m.cost.so)} so far${run.meta.finished ? '' : ` · ≈ ${usd(m.cost.all)} in all`}` : '';
+  $('eta-cost').textContent = m.cost ? `VMs: ${usd(m.cost.so)} so far${run.meta.finished || m.cost.all == null ? '' : ` · ≈ ${usd(m.cost.all)} in all`}` : '';
   $('segs').innerHTML = m.rows.filter((r) => r.state !== 'skipped').map((r) => {
     const fill = r.state === 'current' ? `<i style="width:${(100 * r.frac).toFixed(1)}%"></i>` : '<i></i>';
-    return `<div class="seg ${r.state}" style="flex:${Math.max(r.dur || r.s.expect, 0.5).toFixed(2)} 1 0" title="${escH(r.s.label)}">${fill}</div>`;
+    return `<div class="seg ${r.state}" style="flex:${Math.max(r.dur || r.s.expect, 0.5).toFixed(2)} 1 0" title="${escH(shown(r.s.label))}">${fill}</div>`;
   }).join('');
   const nDone = m.rows.filter((r) => r.state === 'done').length;
   $('steps-sum').textContent = `${nDone} of ${m.rows.filter((r) => r.state !== 'skipped').length} steps done`;
@@ -334,17 +390,56 @@ function renderProgress() {
     if (r.state === 'done') right = `${fmtD(r.dur)} (expected ${fmtD(r.s.expect)})`;
     else if (r.state === 'failed') right = `failed after ${fmtD(r.dur)}`;
     else if (r.state === 'skipped') right = 'skipped';
-    else if (r.state === 'current') { right = run.meta.finished ? 'stopped' : `${fmtD(r.el)} · ≈ ${fmtD(r.left)} left`; how = r.how || ''; }
-    else { right = run.meta.finished ? 'not run' : `≈ ${fmtD(r.left)}`; how = r.how || ''; }
-    return `<div class="steprow ${r.state}"><span>${icon}</span><span>${escH(r.s.label)}</span><span>${right}</span>${how ? `<span class="how">${escH(how)}</span>` : ''}</div>`;
+    else if (r.state === 'current') { right = run.meta.finished && !m.replaying ? 'stopped' : `${fmtD(r.el)} · ≈ ${fmtD(r.left)} left`; how = r.how || ''; }
+    else { right = run.meta.finished && !m.replaying ? 'not run' : `≈ ${fmtD(r.left)}`; how = r.how || ''; }
+    return `<div class="steprow ${r.state}"><span>${icon}</span><span>${escH(shown(r.s.label))}</span><span>${right}</span>${how ? `<span class="how">${escH(how)}</span>` : ''}</div>`;
   }).join('');
+}
+
+// What a HammerDB lane is doing now (bench/live.py): the phase, new orders a minute, the change meter.
+function ordersRate(o, span) {  // new orders a minute over the last `span` seconds of samples [t, orders so far]
+  if (!o || o.length < 2) return null;
+  const last = o[o.length - 1]; let first = o[0];
+  for (let i = o.length - 2; i >= 0; i--) { first = o[i]; if (last[0] - o[i][0] >= span) break; }
+  return last[0] > first[0] ? (last[1] - first[1]) / (last[0] - first[0]) * 60 : null;
+}
+function spark(o) {  // each 10 s step's rate, as a small line
+  const r = []; for (let i = 1; i < o.length; i++) if (o[i][0] > o[i - 1][0]) r.push((o[i][1] - o[i - 1][1]) / (o[i][0] - o[i - 1][0]) * 60);
+  if (r.length < 2) return '';
+  const w = 220, h = 30, hi = Math.max(...r, 1);
+  const pts = r.map((v, i) => `${(i / (r.length - 1) * w).toFixed(1)},${(h - v / hi * (h - 2) - 1).toFixed(1)}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="new orders a minute over the lane"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+}
+function renderLive() {
+  const L = run && run.live, box = $('live');
+  if (!L || !L.phase || run.meta.finished || L.phase === 'done') { box.hidden = true; return; }
+  box.hidden = false;
+  const now = nowS(), pct = (x) => `${(100 * x).toFixed(2)}%`;
+  const ph = L.phase.charAt(0).toUpperCase() + L.phase.slice(1);
+  $('live-phase').textContent = `${shown(L.label || L.lane)} · ${ph}`;
+  $('live-when').textContent = L.phase_started ? (L.phase_ends ? `${fmtD(now - L.phase_started)} of ${fmtD(L.phase_ends - L.phase_started)}`
+    : `${fmtD(now - L.phase_started)} so far`) : '';
+  const rate = ordersRate(L.orders, 60);
+  $('live-orders').innerHTML = rate == null ? 'New orders a minute: waiting for HammerDB …'
+    : `New orders a minute: <span class="big">${num(Math.round(rate))}</span> (last minute) ${spark(L.orders)}`;
+  let m = '';
+  if (L.cut) {
+    const rd = (L.readings || []).map((r) => `${fmtD(r.s)} ${pct(r.share)}`).join(' · ');
+    m = `Changed since the cut: ${rd || 'waiting for the first reading'}`;
+    const short = (x) => `${+(100 * x).toFixed(2)}%`;
+    if (L.target != null && L.band != null) m += ` · aiming just under ${short(L.target)} (${short(L.target - L.band)}–${short(L.target)})`;
+    if (L.phase === 'falling behind' && L.copy_due) m += ` · copy due in ≈ ${fmtD(L.copy_due - now)}`;
+    if (L.outage_s != null) m += ` · behind for ${fmtD(L.outage_s)} before the copy`;
+  }
+  $('live-meter').textContent = m;
+  $('live-meter').hidden = !m;
 }
 
 function frame(now) {
   const dt = lastFrame ? Math.min(0.1, (now - lastFrame) / 1000) : 0; lastFrame = now;
   if (playing) clock += dt * speed;
-  render(dt * (run && run.meta.finished ? speed : 1));
-  if (now - lastProgress > 250) { lastProgress = now; if (run) renderProgress(); }
+  render(dt);  // particles move at screen speed; a faster replay sends more of them (render)
+  if (now - lastProgress > 250) { lastProgress = now; if (run) { renderProgress(); renderLive(); } }
   requestAnimationFrame(frame);
 }
 
@@ -362,7 +457,7 @@ async function loadRun(name, keepClock) {
   if (!firstLoad) {  // live update: keep particles, note when new events arrived
     for (const l of lanes) { const ev = data.lanes[l.id] || []; if (ev.length > l.events.length) { l.events = ev; l.seenWall = performance.now(); } }
     calibrate();
-    run.steps = data.steps;
+    run.steps = data.steps; run.live = data.live;
     const wasLive = !run.meta.finished; run.meta = data.meta;
     if (wasLive && data.meta.finished) { build(); clock = 0; playing = false; $('play').textContent = 'Replay as race'; document.title = 'pgdelta race'; }
     return;
@@ -377,7 +472,7 @@ async function loadRun(name, keepClock) {
 async function refreshList() {
   const list = await (await fetch('/api/runs')).json();
   const current = $('runs').value;
-  $('runs').innerHTML = list.map((r) => `<option value="${r.name}">${r.example ? '★ ' : ''}${r.title}${r.finished ? '' : ' (live)'}</option>`).join('');
+  $('runs').innerHTML = list.map((r) => `<option value="${r.name}">${r.example ? '★ ' : ''}${escH(shown(r.title))}${r.finished ? '' : ' (live)'}</option>`).join('');
   if (current) $('runs').value = current;
   return list;
 }
@@ -391,8 +486,8 @@ async function init() {
 }
 
 $('runs').onchange = () => { location.hash = $('runs').value; loadRun($('runs').value); };
-$('play').onclick = () => { if (!run || !run.meta.finished) return; const ends = lanes.map(endOf).filter((x) => x != null);
-  if (!playing && ends.length && clock >= Math.max(...ends)) clock = 0; playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; };
+$('play').onclick = () => { if (!run || !run.meta.finished) return;
+  if (!playing && clock >= replayEnd()) clock = 0; playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; };
 $('restart').onclick = () => { clock = 0; lanes.forEach((l) => { l.particles = []; }); if (run && run.meta.finished) { playing = true; $('play').textContent = 'Pause'; } };
 $('speed').onchange = () => { speed = parseFloat($('speed').value); };
 window.addEventListener('hashchange', () => { const n = decodeURIComponent(location.hash.slice(1)); if (n && (!run || n !== run.meta.name)) { $('runs').value = n; loadRun(n); } });

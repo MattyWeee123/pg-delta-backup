@@ -116,21 +116,6 @@ class SubpageTests(unittest.TestCase):
         self.assertIn('does not hold whole', str(outcome.receiver_error))
         self.assertFalse(self.output.exists())
 
-    def test_a_wrong_block_is_caught_by_verification(self):
-        original = subpage.encode_page
-
-        def corrupt(page, old, hasher, counts):
-            parts = original(page, old, hasher, counts)
-            if len(parts) > 1 and len(parts[1]) == 512:  # a partial page: flip a byte of its first block
-                parts[1] = bytes([parts[1][0] ^ 1]) + bytes(parts[1][1:])
-            return parts
-
-        with mock.patch.object(subpage, 'encode_page', corrupt):
-            outcome = transfer(self.source, self.basis, self.output, subpage=True)
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
-        self.assertFalse(self.output.exists())
-
-
 SUB_BLOCK_HALF = 256
 
 

@@ -44,7 +44,7 @@ def engine(jobs=1, backend='process', rebuild='copy-patch', verify='pipelined', 
     """transfer() keywords for one engine configuration (the sender uses the same jobs unless told)."""
     return {'jobs': jobs if sender_jobs is None else sender_jobs, 'hash_backend': backend,
             'receiver_jobs': jobs,
-            'receiver_options': {'hash_backend': backend, 'rebuild': rebuild, 'verify': verify}}
+            'receiver_options': {'hash_backend': backend, 'rebuild': rebuild}}  # verify: removed Dec 1, 2026
 
 
 # label: configuration. The EXP-06 cells (baseline, A only, B only, A + B + C), the EXP-05 thread
@@ -70,8 +70,7 @@ def expected_switches(config):
     backend = 'serial' if jobs == 1 else options['hash_backend']
     sender_jobs = config['jobs']
     return {'sender': {'jobs': sender_jobs, 'hash_backend': 'serial' if sender_jobs == 1 else options['hash_backend']},
-            'receiver': {'jobs': jobs, 'hash_backend': backend, 'rebuild': options['rebuild'],
-                         'verify': 'pipelined' if jobs > 1 and options['verify'] == 'pipelined' else 'sequential'}}
+            'receiver': {'jobs': jobs, 'hash_backend': backend, 'rebuild': options['rebuild']}}
 
 
 def settle(test):
@@ -112,7 +111,7 @@ class EngineTestCase(unittest.TestCase):
                 self.assertEqual(outcome.receiver['switches'], expected_switches(config)['receiver'])
                 if outcome.sender['mode'] == 'reuse':
                     self.assertEqual(outcome.sender['pages']['sent'], expected_sent)
-                self.assertEqual(outcome.receiver['files_verified'], outcome.sender['files']['total'])
+                self.assertEqual(outcome.receiver['files_written'], outcome.sender['files']['total'])
                 results[label] = (comparable(outcome), outcome)
             remove_tree(output)
         first = next(iter(results))
@@ -223,8 +222,7 @@ class SerialMeansInProcessTests(EngineTestCase):
         build_shapes(self.source, self.basis)
         refuse = mock.Mock(side_effect=AssertionError('jobs 1 must not start workers'))
         with mock.patch('pgdelta.tree.ProcessPoolExecutor', refuse), \
-                mock.patch('pgdelta.tree.ThreadPoolExecutor', refuse), \
-                mock.patch('pgdelta.receiver._Verifier', refuse):
+                mock.patch('pgdelta.tree.ThreadPoolExecutor', refuse):
             for rebuild in ('copy-patch', 'gap-fill'):
                 for verify in ('pipelined', 'sequential'):
                     for backend in ('process', 'thread'):
@@ -234,7 +232,6 @@ class SerialMeansInProcessTests(EngineTestCase):
                                                **engine(1, backend, rebuild, verify))
                             self.assertIsNone(outcome.receiver_error, repr(outcome.receiver_error))
                             self.assertEqual(snapshot(output), snapshot(self.source))
-                            self.assertEqual(outcome.receiver['switches']['verify'], 'sequential')
                             self.assertEqual(outcome.sender['hash_backend'], 'serial')
         refuse.assert_not_called()
 
@@ -244,7 +241,7 @@ class SerialMeansInProcessTests(EngineTestCase):
         outcome = transfer(self.source, self.basis, self.output)
         self.assertEqual(outcome.sender['switches'], {
             'sender': {'jobs': 1, 'hash_backend': 'serial'},
-            'receiver': {'jobs': 1, 'hash_backend': 'serial', 'rebuild': 'copy-patch', 'verify': 'sequential'}})
+            'receiver': {'jobs': 1, 'hash_backend': 'serial', 'rebuild': 'copy-patch'}})
 
 
 class HashPoolShutdownTests(unittest.TestCase):
@@ -397,7 +394,8 @@ class CopierTests(unittest.TestCase):
 
 
 class BasisChangedTests(EngineTestCase):
-    """B must be immutable; if it changes while O is built from it, verification must catch it."""
+    """B must be immutable: a change of size while O is built from it fails the run. (A change of content was
+    caught by the receiver's own check until December 1, 2026, when that check was removed.)"""
 
     def setUp(self):
         super().setUp()
@@ -417,29 +415,6 @@ class BasisChangedTests(EngineTestCase):
                 byte = stream.read(1)
                 stream.seek(3 * PAGE + 100)
                 stream.write(bytes([byte[0] ^ 0x01]))
-
-    def test_basis_changed_during_the_copy_fails_verification(self):
-        real_copy, real_pread = _Copier.copy, receiver_module.pread_exact
-
-        def copy(copier, *args):
-            self.corrupt_basis_once()
-            return real_copy(copier, *args)
-
-        def pread(*args):
-            self.corrupt_basis_once()
-            return real_pread(*args)
-        for label in ('baseline', 'B only', 'A+B+C N=2', 'A+C N=2', 'threads B+C'):
-            with self.subTest(config=label):
-                write_tree(self.basis, {'base/1/rel': self.old})
-                self.corrupted = False
-                with mock.patch.object(_Copier, 'copy', copy), mock.patch('pgdelta.receiver.pread_exact', pread):
-                    outcome = transfer(self.source, self.basis, self.output, **CONFIGS[label])
-                self.assertTrue(self.corrupted)
-                self.assertIsInstance(outcome.receiver_error, VerificationError)
-                self.assertIsInstance(outcome.sender_error, PeerError)
-                self.assertEqual(outcome.sender_error.exit_code, 4)
-                self.assert_nothing_published()
-        settle(self)
 
     def test_basis_that_changed_size_is_refused(self):
         real_open = receiver_module._Receiver._open_basis
@@ -464,7 +439,7 @@ class GapProtocolTests(EngineTestCase):
         outcome = Outcome()
         thread = run_receiver_thread(receive_channel, outcome, self.basis, self.output, reuse_any_basis=True,
                                      rebuild=rebuild)
-        hello = {'protocol_version': 1, 'block': PAGE, 'node_blocks': 4,
+        hello = {'protocol_version': protocol.PROTOCOL_VERSION, 'block': PAGE, 'node_blocks': 4,
                  'key': base64.b64encode(bytes(32)).decode(), 'source_identity': None, 'root_mode': 0o700,
                  'directories': [['base', 0o700]], 'files': [['base/f', size, 0o600]]}
         replies = []
@@ -505,7 +480,7 @@ class GapProtocolTests(EngineTestCase):
                     data = rng.randbytes(size)
                     frames = [(protocol.PAGE_DATA, protocol.page_data_head(0, page)
                                + data[page * PAGE:(page + 1) * PAGE]) for page in sent]
-                    frames.append((protocol.FILE_DONE, protocol.encode_file_done(0, size, bytes(16))))
+                    frames.append((protocol.FILE_DONE, protocol.encode_file_done(0, size)))
                     outcome, replies = self.fake_sender(size, frames, rebuild)
                     self.assertIsInstance(outcome.receiver_error, ProtocolError, repr(outcome.receiver_error))
                     self.assertIn('neither sent nor', str(outcome.receiver_error))
@@ -552,13 +527,13 @@ class MidRunFailureTests(EngineTestCase):
             self.check_failure(lambda config: transfer(self.source, self.basis, self.output, node_blocks=8,
                                                        **config), PeerError)
 
-    def test_corruption_in_transit_fails_verification_for_every_switch(self):
+    def test_a_bad_page_frame_fails_the_transfer_for_every_switch(self):
         def run(config):
             CorruptingChannel.corrupted = 0
             outcome = transfer(self.source, self.basis, self.output, sender_class=CorruptingChannel, **config)
-            self.assertEqual(outcome.sender_error.exit_code, 4)
+            self.assertEqual(outcome.sender_error.exit_code, 3)
             return outcome
-        self.check_failure(run, VerificationError)
+        self.check_failure(run, ProtocolError)
 
     def test_receiver_interrupted_while_writing(self):
         class InterruptingChannel(Channel):
@@ -578,7 +553,7 @@ class MidRunFailureTests(EngineTestCase):
     def test_hashing_workers_killed_mid_run(self):
         class KillingChannel(Channel):
             def send(self, code, *parts):
-                if code == protocol.PAGE_DATA:
+                if code == protocol.LEAF_REQUEST:  # both ends' hashing workers are busy then
                     for child in multiprocessing.active_children():
                         try:
                             os.kill(child.pid, signal.SIGKILL)

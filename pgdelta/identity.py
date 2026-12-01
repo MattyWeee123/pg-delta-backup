@@ -1,8 +1,8 @@
 """Cluster identity from pg_controldata, and the gate that decides whether to compare against B.
 
 The gate is an efficiency policy, not a correctness requirement: whatever it
-decides, every output file is verified against the source digest before O
-is published. By default it skips the comparison (full mode) when B is not
+decides, a page of B is reused only when its keyed digest equals the source
+page's. By default it skips the comparison (full mode) when B is not
 known to be a copy of the same cluster and build, because such a basis
 seldom has equal pages at the same offsets. --reuse-any-basis compares
 against any basis.
@@ -149,11 +149,9 @@ def _compare(source_identity, basis_identity):
 def gate(source_identity, basis_identity, reuse_any_basis=False):
     """Return (reuse, reason): whether to compare S with B page by page and copy equal pages from B.
 
-    This is an efficiency policy, not a correctness requirement. Correctness
-    comes from verification: every output file, including each page copied
-    from B, is re-hashed and checked against the source's keyed digest before
-    O is published. Reusing an unrelated basis therefore costs at most the
-    digest traffic of the comparison; it can never produce a wrong output.
+    This is an efficiency policy, not a correctness requirement: a page of B
+    is reused only when its keyed digest equals the source page's, so reusing
+    an unrelated basis costs at most the digest traffic of the comparison.
 
     Policy "same-cluster" (the default): reuse only when both identities are
     known, trustworthy and equal on GATE_FIELDS; otherwise use full mode,
@@ -169,4 +167,4 @@ def gate(source_identity, basis_identity, reuse_any_basis=False):
     match, finding = _compare(source_identity, basis_identity)
     if match or not reuse_any_basis:
         return match, finding
-    return True, f'{finding}; reuse allowed by --reuse-any-basis (every reused page is still verified)'
+    return True, f'{finding}; reuse allowed by --reuse-any-basis (a page is reused only when its digest matches)'

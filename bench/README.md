@@ -54,6 +54,28 @@ Flags or a JSON config; anything left out comes from the preset.
 
 You need `gcloud`, signed in (`gcloud auth login`), with the project set (`gcloud config set project …`).
 
+## Profiling (cloud runs)
+
+A cloud run profiles every copy finely enough to find its bottleneck without running it again (`bench/monitor/`;
+the `monitor` setting turns pieces off, and `cpu_platform` pins the CPU generation, e.g. `"Intel Ice Lake"`).
+
+- **Once per run:** each VM's facts (Google's machine type and CPU platform, kernel and PostgreSQL settings, clock
+  offset, versions), and the ceilings measured on the machines themselves: disk read and write speed (fio), the link
+  with 1 and 8 connections (iperf3), round-trip time, and pgdelta's hashing speed. Google's documented limits for
+  the machine and disk are kept beside them.
+- **During each copy, on both VMs:** kernel counters every 0.1 s (CPU with steal time, disk throughput, queue and
+  latency, page cache and unwritten data, pressure stalls, bytes by peer so the copy's traffic is separate from
+  the workload's, TCP stats of the copy's connection, and CPU, I/O and context switches per process and thread);
+  system-wide CPU samples (perf); where the copy's processes block (bpftrace, kernel stacks); pgdelta's Python stacks
+  (py-spy, on- and off-CPU) and its queue levels, waits and phases; and, while the server runs, PostgreSQL's view
+  every 0.5 s (pg_basebackup's phase, every session's wait event, WAL, checkpoints, commits).
+- **After the run:** Google's per-minute disk, CPU and network metrics, then `python -m bench.monitor.analyze RUN_DIR`,
+  which writes `profile.html` and `profile.json`: per copy its phases, each resource against its ceiling second by
+  second, the bottleneck share, the best possible time, the waits and the hottest code.
+
+Every timed step of a run, the new ones included, is recorded in `steps.json`. A laptop test of all of it, in two
+containers driven by the cloud runner's own functions, is `python -m bench.monitor.selftest.run`.
+
 ## Publishing
 
 `--publish` (or the launcher's checkbox):

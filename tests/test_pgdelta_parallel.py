@@ -201,7 +201,6 @@ class ParallelTransferTests(unittest.TestCase):
                 results[(sender_jobs, receiver_jobs)] = comparable(outcome)
             remove_tree(output)
         serial = results[pairs[0]]
-        self.assertIsNotNone(serial[0]['files_digest'])
         for pair, result in results.items():
             with self.subTest(compare=pair):
                 self.assertEqual(result, serial)

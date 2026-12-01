@@ -30,29 +30,31 @@ from pgdelta_support import REPO_ROOT, channel_pair, python_command, snapshot, s
 
 # pgdelta_frames' session as the code before EXP-13 sent it (commit BASE_COMMIT, recorded with
 # `python tests/pgdelta_frames.py [WINDOW]`). The window orders the source-to-dest stream; nothing else.
-BASE_COMMIT = '3c0b8fa'
+BASE_COMMIT = '30abccd'  # protocol 2 (December 1, 2026)
+# Protocol 2 (December 1, 2026): FILE_DONE lost its file digest and the receiver's COMPLETE its verification
+# statistics, on purpose; every other frame is byte for byte what EXP-13's baseline sent.
 BEFORE_SOURCE_TO_DEST = {
-    None: '4394016e6275fcbd879e0edc5881ae6a2b287d078cd8e2f8d98512770ddd361e',
-    1: '6fc7ec8c68411cb9b80329db20b237802a7dd83fe82e9cd6defacaefd089b62c',
-    4: '4394016e6275fcbd879e0edc5881ae6a2b287d078cd8e2f8d98512770ddd361e',
-    16: '739062a3ac5e86219135e5b3111cda1a78c40f3bbcd117e858fac8e66bb971eb',
+    None: '0799b6d86d1cccb051511c30d0d4cfcaece2d3bade98afe816442a6acc35099f',
+    1: 'aeb7654f1ea7b71136a477d85fc2dd9a52e287521ca08309993ef5edc2bedaaf',
+    4: '0799b6d86d1cccb051511c30d0d4cfcaece2d3bade98afe816442a6acc35099f',
+    16: '5d5cadc2b726c47b9efd9d1cafd74a9273eede20635f44189c4c9feee813b103',
 }
 BEFORE = {
     'source_to_dest_frames': {'COMPLETE': 1, 'FILE_DONE': 29, 'HELLO': 1, 'LEAF_REQUEST': 20, 'PAGE_DATA': 38},
-    'dest_to_source': {'ACCEPT': '42358891ee5839a5faf520ac95d8936e42eb7e3229190f43ffcef097967fd285',
+    'dest_to_source': {'ACCEPT': '0cbfdbd882302b577d99290bb0cea10c77db10181508fa1b937e274ae39323da',
                        'BASIS_NODES': '9fb99aa5329937996a5e09c15542dd5756b9dde637011008832c3be838a7e3a8',
                        'LEAF_DIGESTS': '14d8cbf35d0f9cf66ca7d1536700856f5419b761f4451c50ed9c7e8b08d16e35'},
     'dest_to_source_frames': {'ACCEPT': 1, 'BASIS_NODES': 27, 'LEAF_DIGESTS': 20},
     'complete_published': True,
-    'complete_receiver': 'b8d24c5dc0a237bec6e65b8d5984c2d3b485a36aaf5312eec1477edb733447ed',
+    'complete_receiver': '95f4fba067c9bd7a812ee0f295f94462662b4c2cfe310c54848ea3b5427d5daa',
     'complete_receiver_keys': [
         'basis_copies', 'basis_copy_bytes', 'basis_identity', 'bytes_copied', 'bytes_read', 'bytes_written',
-        'copy_seconds', 'directories', 'files', 'files_digest', 'files_verified', 'fsync', 'fsync_effective',
+        'copy_seconds', 'directories', 'files', 'files_written', 'fsync', 'fsync_effective',
         'fsync_mode', 'fsync_seconds', 'fsync_wait_seconds', 'gate_reason', 'hash_basis_seconds', 'in_place',
         'in_place_tree', 'jobs', 'leaf_nodes_cached', 'leaf_nodes_reread', 'mode', 'output',
         'page_bytes_received', 'pages_copied', 'pages_received', 'pool_first_ready_seconds',
         'pool_ready_seconds', 'pool_start_seconds', 'prefetch', 'published', 'rebuild_seconds', 'receipt',
-        'reuse_policy', 'source_identity', 'switches', 'verify_seconds', 'verify_wait_seconds',
+        'reuse_policy', 'source_identity', 'switches',
         'whole_file_copies', 'worker_start_method', 'writeback_calls', 'writeback_seconds'],
 }
 SENDER_TIMERS = ['connect_s'] + [f'{kind}_{field}' for kind in waits.KINDS
@@ -109,7 +111,7 @@ class WireTests(TreeTestCase):
         old = self.root / 'before'
         with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
             tar.extractall(old, filter='data')
-        self.assertFalse((old / 'pgdelta' / 'waits.py').exists())
+        self.assertIn('PROTOCOL_VERSION = 2', (old / 'pgdelta' / 'protocol.py').read_text())  # the same protocol
         env = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
         env['PYTHONPATH'] = str(old)
         for window in (4, 16):

@@ -1,6 +1,6 @@
-"""EXP-91's two changes: the sender hashing ahead on a thread of its own (--hash-ahead), and the receiver reading
-each run back as it writes it (--verify-scope as-written). Both change when work is done, never what is sent or
-written: every refresh must equal the source, and a misplaced or corrupted write must still fail.
+"""EXP-91's sender change: hashing ahead on a thread of its own (--hash-ahead). It changes when work is done, never
+what is sent or written: every refresh must equal the source. (EXP-91's receiver change, reading each run back as it
+was written to verify it, went with the receiver's own check on December 1, 2026.)
 """
 
 import os
@@ -109,6 +109,17 @@ class HashAheadTests(InPlaceTestCase):
         self.assertGreater(outcome.sender['hash_ahead']['read_ahead_reads'], 0)
         settle(self)
 
+    def test_one_read_ahead_runs_across_files(self):
+        # The next planned file's runs join the read-ahead while this file's are still being sent; nothing sent
+        # or written changes (every refresh equals the source, as above).
+        heavy_trees(self.source, self.basis)
+        outcome = transfer(self.source, self.basis, None, **self.options(hash_ahead=1 << 30, read_ahead=3))
+        self.assert_refreshed(outcome)
+        counts = outcome.sender['hash_ahead']
+        self.assertGreater(counts['files_looked_ahead'], 0)
+        self.assertGreater(counts['read_ahead_reads'], counts['files_looked_ahead'])
+        settle(self)
+
     def test_a_planning_failure_ends_the_run_and_leaves_b_blocked(self):
         pg_shapes(self.source, self.basis)
         original, calls = sender_module._Sender._plan, []
@@ -151,148 +162,6 @@ class HashAheadTests(InPlaceTestCase):
         self.assertEqual((cli._sender_kwargs(args, None)['hash_ahead'], cli._read_ahead(args)), (0, 0))
 
 
-class AsWrittenTests(InPlaceTestCase):
-    """--verify-scope as-written: each run read back as it is written, every node composed from those leaves."""
-
-    def options(self, config=None, scope='as-written'):
-        options = in_place(config) if config else {'receiver_options': {'in_place': True}}
-        options['receiver_options'] = dict(options['receiver_options'], verify_scope=scope)
-        return options
-
-    def reset(self):
-        shutil.rmtree(self.root / 'S', ignore_errors=True)
-        shutil.rmtree(self.root / 'B', ignore_errors=True)
-
-    def test_every_shape_and_engine_is_refreshed_and_verified(self):
-        for name, config in CONFIGS.items():
-            with self.subTest(config=name):
-                self.reset()
-                pg_shapes(self.source, self.basis)
-                outcome = transfer(self.source, self.basis, None, **self.options(config))
-                self.assert_refreshed(outcome)
-                self.assertEqual(outcome.receiver['verify_scope'], 'as-written')
-                counts = outcome.receiver['verify_written']
-                self.assertEqual(counts['pages_read_back'], outcome.receiver['pages_received'])
-                # Read again: only the neighbours of runs in nodes sent whole (a new or grown file's).
-                self.assertLess(counts['pages_reread'], counts['pages_read_back'] / 4)
-                self.assertEqual(outcome.receiver['files_verified'], outcome.receiver['files'])
-                settle(self)
-
-    def test_heavy_nodes_are_composed_instead_of_reread(self):
-        heavy_trees(self.source, self.basis)
-        shutil.copytree(self.basis, self.root / 'B2', symlinks=True)
-        written = transfer(self.source, self.root / 'B2', None, **self.options(scope='written'))
-        as_written = transfer(self.source, self.basis, None, **self.options())
-        self.assert_refreshed(written, self.root / 'B2')
-        self.assert_refreshed(as_written)
-        self.assertEqual(snapshot(self.basis), snapshot(self.root / 'B2'))
-        before, after = written.receiver['verify_written'], as_written.receiver['verify_written']
-        self.assertGreater(before['nodes_reread'], 0)
-        self.assertLess(after['nodes_reread'], before['nodes_reread'])
-        self.assertGreater(after['nodes_composed'], before['nodes_composed'])
-        # An unwritten node beside a run in a node sent whole (the grown file's end) is re-read whole, not kept.
-        self.assertLessEqual(after['nodes_kept'], before['nodes_kept'])
-        self.assertGreaterEqual(after['nodes_kept'], before['nodes_kept'] - 2)
-        settle(self)
-
-    def test_a_page_written_at_the_wrong_offset_fails_the_verification(self):
-        pg_shapes(self.source, self.basis)
-        original, calls = receiver_module._write_all, []
-
-        def misplaced(fd, data, offset):
-            calls.append(offset)
-            return original(fd, data, offset + PAGE if len(calls) == 1 else offset)
-
-        with mock.patch.object(receiver_module, '_write_all', misplaced):
-            outcome = transfer(self.source, self.basis, None, **self.options())
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
-        self.assertIn('does not match the source digest', str(outcome.receiver_error))
-        self.assertTrue(os.path.lexists(self.basis / MARKER))  # still blocked
-        settle(self)
-
-    def test_bytes_written_unlike_those_received_fail_the_verification(self):
-        # The read-back hashes what the file holds, not what arrived: a write that changes the bytes is caught.
-        heavy_trees(self.source, self.basis)
-        original, calls = receiver_module._write_all, []
-
-        def corrupting(fd, data, offset):
-            calls.append(offset)
-            if len(calls) == 2:
-                data = bytes(data[:-1]) + bytes([data[-1] ^ 1])
-            return original(fd, data, offset)
-
-        with mock.patch.object(receiver_module, '_write_all', corrupting):
-            outcome = transfer(self.source, self.basis, None, **self.options())
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
-        self.assertTrue(os.path.lexists(self.basis / MARKER))
-        settle(self)
-
-    def test_the_misplaced_write_switch_is_caught(self):
-        # EXP-32's negative control, with this scope and with hashing ahead.
-        for hash_ahead in (0, 1 << 30):
-            with self.subTest(hash_ahead=hash_ahead):
-                self.reset()
-                heavy_trees(self.source, self.basis)
-                with mock.patch.dict(os.environ, {receiver_module.MISPLACE_ENV: '1'}):
-                    outcome = transfer(self.source, self.basis, None, hash_ahead=hash_ahead,
-                                       read_ahead=3 if hash_ahead else 0, **self.options())
-                self.assertIsInstance(outcome.receiver_error, VerificationError)
-                self.assertTrue(os.path.lexists(self.basis / MARKER))
-                self.assertFalse(os.path.lexists(self.basis / CONTROL_FILE))  # blocked from starting
-                rerun = transfer(self.source, self.basis, None, **self.options())
-                self.assert_refreshed(rerun)
-                settle(self)
-
-    def test_a_run_of_like_pages_written_a_page_back_is_caught(self):
-        # The review's case: nodes sent whole (--high-churn-node-fraction) may hold pages equal to B's. A run of zero
-        # pages written one page back reads back unchanged (B's last page is zero too) and overwrites the last page
-        # of the run before it, which was read back already. Its neighbours are read again at the file's end.
-        rng = random.Random(911)
-        old = [rng.randbytes(PAGE) for _ in range(135)] + [bytes(PAGE)]
-        new = [rng.randbytes(PAGE) for _ in range(128)] + [bytes(PAGE)] * 8  # 0-127 changed, 128-135 zero
-        for scope in ('written', 'as-written'):
-            with self.subTest(scope=scope):
-                self.reset()
-                write_tree(self.basis, {'PG_VERSION': b'17\n', CONTROL_FILE: bytes(PAGE), 'base/1/f': b''.join(old)})
-                write_tree(self.source, {'PG_VERSION': b'17\n', CONTROL_FILE: bytes(PAGE), 'base/1/f': b''.join(new)})
-                original, shifted = receiver_module._write_all, []
-
-                def back_one(fd, data, offset):
-                    if offset == 128 * PAGE and not shifted:  # the second run, all zero pages
-                        shifted.append(offset)
-                        offset -= PAGE
-                    return original(fd, data, offset)
-
-                with mock.patch.object(receiver_module, '_write_all', back_one):
-                    outcome = transfer(self.source, self.basis, None, high_churn_node_fraction=0.1,
-                                       **self.options(scope=scope))
-                self.assertEqual(shifted, [128 * PAGE])
-                self.assertIsInstance(outcome.receiver_error, VerificationError)
-                self.assertTrue(os.path.lexists(self.basis / MARKER))
-                settle(self)
-
-    def test_as_written_needs_in_place(self):
-        pg_shapes(self.source, self.basis)
-        before = snapshot(self.basis)
-        outcome = transfer(self.source, self.basis, self.root / 'O', receiver_options={'verify_scope': 'as-written'})
-        self.assertIsInstance(outcome.receiver_error, InvalidInput)
-        self.assertIn('--verify-scope as-written needs --in-place', str(outcome.receiver_error))
-        self.assertEqual(snapshot(self.basis), before)
-        settle(self)
-
-    def test_both_changes_together_on_every_engine(self):
-        for name, config in CONFIGS.items():
-            with self.subTest(config=name):
-                self.reset()
-                heavy_trees(self.source, self.basis, seed=len(name))
-                options = self.options(config)
-                outcome = transfer(self.source, self.basis, None, hash_ahead=6 * PAGE, read_ahead=2, **options)
-                self.assert_refreshed(outcome)
-                counts = outcome.receiver['verify_written']
-                self.assertLess(counts['pages_reread'], counts['pages_read_back'] / 4)
-                settle(self)
-
-
 class StallWatchTests(unittest.TestCase):
     def test_the_planners_wait_counts_while_the_sending_thread_waits_for_it(self):
         channel = types.SimpleNamespace(sending_since=None)
@@ -319,14 +188,13 @@ class LiveTests(StubServerTestCase):
         with self.env():
             outcome = transfer(self.datadir, basis, None, source_kind='live', pg_controldata=self.stub,
                                pg_conn='host=stub user=u password=pw', psql=self.psql, hash_ahead=2 * PAGE,
-                               read_ahead=2, receiver_options={'in_place': True, 'verify_scope': 'as-written'})
+                               read_ahead=2, receiver_options={'in_place': True})
         self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
         self.assertIsNone(outcome.receiver_error, repr(outcome.receiver_error))
         self.assertEqual((basis / 'base/5/16384').read_bytes()[:64], bytes.fromhex('aa' * 64))
         self.assertEqual((basis / 'base/5/77777').read_bytes(), bytes.fromhex('bb' * PAGE))
         self.assertFalse(os.path.lexists(basis / MARKER))
         self.assertEqual(outcome.sender['hash_ahead']['bytes'], 2 * PAGE)
-        self.assertEqual(outcome.receiver['verify_scope'], 'as-written')
         settle(self)
 
 

@@ -24,7 +24,7 @@ S and its old copy B: 579M each
 changed 1% of 2000000 rows (hot)
 1. pg_basebackup copied all of S: 341M in 0.51 s
 2. pgdelta refreshes B into O:
-pgdelta: published …/demo-work/O (reuse mode): 982 files verified, 798 pages received, 42893 pages reused from the basis
+pgdelta: published …/demo-work/O (reuse mode): 982 files written, 798 pages received, 42893 pages reused from the basis
 pgdelta: complete (reuse mode: source and basis identities match): 798 of 43691 pages sent; 6596008 bytes to the destination, 63107 bytes back; 0.414 s
 3. O started: rows and balance 2000000|140000, source 2000000|140000
    MATCH
@@ -36,8 +36,9 @@ pgdelta: complete (reuse mode: source and basis identities match): 798 of 43691 
 
 1. **What to compare.** Both sides split their copy into 8 KiB pages and group the pages into nodes (a hash tree). The sender hashes S; the receiver hashes B. A node whose digest matches is skipped whole; only nodes that differ are compared page by page.
 2. **No waiting.** Several files are hashed ahead of the one being sent (`--hash-ahead`, `--window`), on 4 worker processes a side (`--jobs`), so the questions and answers overlap the hashing instead of waiting for it.
-3. **What to send.** Only pages that differ, plus whatever B lacks. A stopped source is read directly (`--source-kind datadir`) and, like `pg_basebackup`, old WAL is left out: the copy gets only the WAL it needs to start. A running source is read in backup mode (`--source-kind live`).
-4. **How the copy is built.** Either a new copy O beside B, verified by reading it back and published by one rename, or B patched in place (`--in-place`): only the changed pages are written, each checked as it is written, with the files' syncs on a worker thread; B stays blocked from starting until every file matches.
+3. **What to send.** Only pages that differ, plus whatever B lacks. A stopped source is read directly (`--source-kind datadir`) and, like `pg_basebackup`, old WAL is left out: the copy gets only the WAL it needs to start. A running source is read in backup mode (`--source-kind live`); with `receive --wal-conn`, its WAL is streamed during the copy by PostgreSQL's own `pg_receivewal`, as `pg_basebackup -X stream` does, and the copy gets a `backup_manifest` that `pg_verifybackup` can check.
+4. **How the copy is built.** Either a new copy O beside B, published by one rename, or B patched in place (`--in-place`): only the changed pages are written, with the files' syncs on a worker thread; B stays blocked from starting until every file is written. Like `pg_basebackup`, pgdelta leaves the bytes in transit to TCP and on disk to the disks, checks the pages it sends against PostgreSQL's page checksums when the cluster has them, and relies on WAL replay for pages that changed during the copy.
+5. **Native core.** `python -m pgdelta.native` builds a small C library (it needs a C compiler and OpenSSL's libcrypto) that hashes a whole run of pages, and checks their page checksums, in one call; without it pgdelta does the same in Python, more slowly.
 
 See [pgdelta/README.md](pgdelta/README.md) for every option.
 

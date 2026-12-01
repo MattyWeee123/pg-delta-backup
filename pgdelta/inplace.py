@@ -377,7 +377,7 @@ def open_for_update(path):
     """B's file for writing in place: read-write, created (mode 0600) if missing, never truncated, no symlink.
 
     A file B holds read-only is made writable by its owner first; its final
-    mode is applied once it is verified. A file with another hard link is
+    mode is applied once it is written. A file with another hard link is
     refused (check_links refused those at the start), before any change.
     """
     try:

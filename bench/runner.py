@@ -13,7 +13,15 @@ from viz import runs
 
 def title_of(cfg: RunConfig) -> str:
     where = 'laptop' if cfg.where == 'laptop' else f'GCP {cfg.machine}, link {cfg.link}'
+    if cfg.workload == 'hammerdb' and cfg.hammerdb.get('snapshot'):
+        h = cfg.hammerdb
+        return (f"{' vs '.join(cfg.methods)}, {h['warehouses']:,} warehouses, {h['vus']} users, "
+                f"{h['change_target']:.0%} changed ({where}, {_disk(cfg)})")
     return f"{' vs '.join(cfg.methods)}, scale {cfg.scale}, {cfg.change} change ({where})"
+
+
+def _disk(cfg: RunConfig) -> str:
+    return f'{cfg.local_ssds} local SSDs' if cfg.local_ssds else f'{cfg.disk_gb} GB {cfg.disk_type}'
 
 
 def execute(cfg: RunConfig, root: Path = runs.DEFAULT_ROOTS[0], *, work: Path = Path('demo-work'),
@@ -63,6 +71,13 @@ def _publish(run_dir: Path, cfg: RunConfig, markdown: str, log) -> dict:
 
 
 def _setup_line(cfg: RunConfig) -> dict:
+    if cfg.workload == 'hammerdb' and cfg.hammerdb.get('snapshot'):
+        h = cfg.hammerdb
+        setup = {'where': cfg.where, 'workload': f"HammerDB TPROC-C, {h['warehouses']:,} warehouses, {h['vus']} users",
+                 'schedule': f"{h['rampup_minutes']} min ramp-up, {h['baseline_minutes']:g} min baseline, then the cut",
+                 'change': f"{h['change_target']:.0%} of pages since the cut", 'machine': cfg.machine,
+                 'disk': _disk(cfg), 'link': cfg.link, 'zones': ' / '.join(cfg.zones)}
+        return setup
     setup = {'where': cfg.where, 'scale': cfg.scale, 'change': f'1% of rows, {cfg.change}', 'repeats': cfg.repeats}
     if cfg.where == 'gcp':
         setup.update(machine=cfg.machine, disk=f'{cfg.disk_gb} GB {cfg.disk_type}', link=cfg.link,

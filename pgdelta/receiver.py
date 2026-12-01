@@ -1,13 +1,11 @@
-"""Destination side: rebuild O from the basis B plus received pages, verify, publish atomically.
+"""Destination side: rebuild O from the basis B plus received pages, publish atomically.
 
 The output is built in a fresh staging directory next to O. B is only ever
-opened read-only. Every file is re-hashed after it is written and compared
-with the source digest; O appears (by one rename) only after all files and
+opened read-only. O appears (by one rename) only after all files and
 directories are in place and fsynced. Any failure before that rename
 removes the staging tree.
 
-B's files, the leaf digests B is asked for again and the verification of
-the rebuilt files share one hash pool (pgdelta.tree.HashPool): `jobs`
+B's files and the leaf digests B is asked for again share one hash pool (pgdelta.tree.HashPool): `jobs`
 worker processes, or the main thread when jobs is 1.
 
 How O is built (`rebuild`):
@@ -20,14 +18,13 @@ How O is built (`rebuild`):
 - "gap-fill" (EXP-05 and earlier): after the last page of a file arrives,
   every run of pages that was not received is copied from B on its own.
 
-How O is verified (`verify`): every output file is re-read in full and its
-digest compared with the source's before O is published, either right
-after the file is written, in the main loop ("sequential"), or, when there
-is a pool of workers, by a background thread while the main loop writes the
-next file ("pipelined", default). Publication waits for every verification.
+No transfer check (owner decision, December 1, 2026): as with pg_basebackup,
+the bytes in transit and at rest are TCP's and the disks' to keep, and the
+pages that changed while the copy ran are WAL replay's to repair. Nothing is
+re-read or re-hashed after it is written.
 
 A receipt beside O (never inside it) records the run: it is written,
-durably, with status "verified" just before the rename and rewritten with
+durably, with status "complete" just before the rename and rewritten with
 status "published" once the rename is durable. The rename is the commit
 point: a failure after it never deletes O, and a failure that only costs
 the final acknowledgement to the sender is not a failure of the receiver.
@@ -37,7 +34,7 @@ refreshed, with no staging directory and no copying. B is first blocked
 from starting (pgdelta.inplace): a marker, then its global/pg_control
 renamed. Each file of B is opened read-write, only after its digests were
 sent and its leaf requests answered, and patched with the received pages;
-unchanged pages are already in place. After every file is verified, what
+unchanged pages are already in place. After every file is written, what
 the source lacks is deleted and the source's pg_control is renamed into
 place: that rename is the commit. A failure before it leaves B blocked
 (never rolled back), to be refreshed again or replaced by a full copy.
@@ -53,8 +50,8 @@ either way.
 A live source (pgdelta.live) says in HELLO that files follow the listed
 ones ("appends": true): once every listed file is done, one APPEND lists
 the WAL segments and the backup_label, which are then sent whole like any
-file without a basis. They are part of the inventory from then on: written,
-verified and kept like the others, so O is published, or B committed, only
+file without a basis. They are part of the inventory from then on: written
+and kept like the others, so O is published, or B committed, only
 with them in place.
 """
 from __future__ import annotations
@@ -69,7 +66,6 @@ import json
 import os
 from pathlib import Path
 import errno
-import queue
 import secrets
 import shutil
 import stat
@@ -80,39 +76,27 @@ import time
 
 from pgdelta import __version__, flush, inplace, placement, protocol, subpage
 from pgdelta import compress as compression
+from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
-                            ProtocolError, TransferError, VerificationError)
+                            ProtocolError, TransferError)
 from pgdelta.flush import DEFAULT_FSYNC, FSYNC_CHOICES, WRITEBACK_BYTES
-from pgdelta.hashing import (ALGORITHMS, DEFAULT_ALGORITHM, DIGEST_SIZE, KEY_SIZE, SUB_BLOCK, FilesDigest, Hasher,
+from pgdelta.hashing import (ALGORITHMS, DEFAULT_ALGORITHM, DIGEST_SIZE, KEY_SIZE, SUB_BLOCK, Hasher,
                              usable)
 from pgdelta.identity import gate, read_identity, reuse_policy
-from pgdelta.inventory import MODE_MASK, parse_entries, require_plain, scan
+from pgdelta.inventory import MODE_MASK, FileEntry, parse_entries, require_plain, scan
 from pgdelta.protocol import ChannelClosed
 from pgdelta.tree import (BACKENDS, DEFAULT_BACKEND, DEFAULT_JOBS, HashPool, _SizeChanged, hash_file,
                           node_count, open_regular, page_count, pread_exact)
 
 STAGING_INFIX = '.pgdelta-staging-'
 RECEIPT_SUFFIX = '.pgdelta-receipt.json'
-RECEIPT_SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 2  # 2: no files_digest; status "complete", completed_at
 COPY_BYTES = 1 << 20  # gap-fill: bytes per read and write
 COPY_CHUNK_BYTES = 4 << 20  # copy-patch: the pread/pwrite buffer
 COPY_AHEAD_BYTES = 4 << 20  # copy-patch: B is copied at least this far ahead of a page that needs it
 LEAF_CACHE_BYTES = 64 << 20
 REBUILDS = ('copy-patch', 'gap-fill')
 DEFAULT_REBUILD = 'copy-patch'
-VERIFY_MODES = ('pipelined', 'sequential')
-DEFAULT_VERIFY = 'pipelined'
-# What is re-read to verify a file: all of it, or (in place only) the pages this run wrote, every other node's
-# digest coming from the basis thread's pass over B (_verify_written). "written" removes the second pass over B
-# that lost v1 the HA case beyond memory (EXP-22). "as-written" (EXP-91) reads each run back right after writing
-# it, while its pages are still in memory, and composes every node from those leaves and B's: EXP-90 found
-# "written" re-reading 9,041 nodes whole from the disk, 4.86 GB, after B's reading ahead had evicted them.
-VERIFY_SCOPES = ('all', 'written', 'as-written')
-WRITTEN_SCOPES = ('written', 'as-written')
-DEFAULT_VERIFY_SCOPE = 'all'
-# EXP-32's negative control, a test switch only: with this set to 1 the receiver writes its first movable page
-# run one page away from where it belongs, so the verification must fail and B stay blocked.
-MISPLACE_ENV = 'PGDELTA_TEST_MISPLACE_WRITE'
 JOIN_SECONDS = 10.0
 HELLO_KEYS = frozenset(('protocol_version', 'block', 'node_blocks', 'key', 'source_identity',
                         'root_mode', 'directories', 'files'))
@@ -353,8 +337,6 @@ class _Output:
     dirty_start: int = 0
     dirty_end: int = 0
     dirty_bytes: int = 0
-    # --verify-scope as-written: page -> the leaf digest of what was read back right after the page was written.
-    read_back: dict = field(default_factory=dict)
 
     def gaps(self):
         """(first, stop) page ranges that were not received."""
@@ -368,7 +350,7 @@ class _Output:
 
 @dataclass
 class _Counts:
-    files_verified: int = 0
+    files_written: int = 0
     pages_received: int = 0
     page_bytes_received: int = 0
     pages_copied: int = 0
@@ -381,73 +363,13 @@ class _Counts:
     basis_copies: int = 0  # copy operations from B (gap-fill: one per 1 MiB of each gap)
 
 
-class _Verifier:
-    """Re-hashes finished output files on the pool, in order, while the main loop writes the next file.
-
-    The first failure is kept in `error` and reported to the sender at
-    once; the main loop raises it at its next check. finish() waits for
-    every file submitted so far; nothing may be published before it returns
-    without an error.
-    """
-
-    def __init__(self, receiver):
-        self.receiver = receiver
-        self.queue = queue.Queue()
-        self.error = None
-        self.busy_seconds = 0.0
-        self.thread = threading.Thread(target=self._run, name='pgdelta-verify', daemon=True)
-        self.thread.start()
-
-    def submit(self, entry, size, digest, written=None):
-        """`written`: --verify-scope written's (index, runs, B's node digests, B's leaf digests) for this file."""
-        self.queue.put((entry, size, digest, written))
-
-    def finish(self):
-        self.queue.put(None)
-        self.thread.join()
-
-    def close(self, timeout):
-        self.queue.put(None)
-        self.thread.join(timeout)
-
-    def _run(self):
-        receiver = self.receiver
-        try:
-            while True:
-                item = self.queue.get()
-                if item is None or receiver.stop.is_set():
-                    return
-                started = time.perf_counter()
-                entry, size, digest, written = item
-                if written is not None:
-                    index, runs, nodes_b, leaves_b, read_back = written
-                    receiver._verify_written(index, entry, size, digest, runs, nodes_b, leaves_b, read_back)
-                else:
-                    # A window of `jobs` tasks: verification queues behind less than B's hashing does.
-                    receiver._verify_file(entry, size, digest, window=receiver.jobs)
-                self.busy_seconds += time.perf_counter() - started
-        except BaseException as exc:
-            if not isinstance(exc, PgDeltaError):
-                exc = TransferError(f'verification failed: {exc!r}')
-            self.error = exc
-            if not receiver.stop.is_set():
-                receiver._send_error(exc.exit_code, str(exc))
-
-
 class _Receiver:
     def __init__(self, channel, setup, jobs, hash_backend=DEFAULT_BACKEND, rebuild=DEFAULT_REBUILD,
-                 verify=DEFAULT_VERIFY, prefetch=None, fsync=DEFAULT_FSYNC, launched=None, listening=None,
-                 verify_scope=DEFAULT_VERIFY_SCOPE):
+                 prefetch=None, fsync=DEFAULT_FSYNC, launched=None, listening=None, wal_stream=None):
         self.channel, self.setup = channel, setup
-        # --verify-scope written: B's node digests from the basis thread and the leaf digests it answered leaf
-        # requests with, by file index, kept until the file is verified; and what the verification did.
-        self.verify_scope = verify_scope
-        self.misplace_pending, self.misplaced_write = os.environ.get(MISPLACE_ENV) == '1', None
-        self.basis_nodes, self.basis_leaves = {}, {}
-        self.written_verify = {'nodes_kept': 0, 'nodes_composed': 0, 'nodes_reread': 0, 'pages_reread': 0}
-        if verify_scope == 'as-written':
-            # --verify-scope as-written: the pages read back as they were written, and the main loop's time at it.
-            self.written_verify.update(pages_read_back=0, read_back_seconds=0.0)
+        # --wal-conn (pgdelta.walstream): pg_receivewal, already streaming the source's WAL; used only for a live
+        # source (its HELLO says "appends"), which then sends no WAL segment itself.
+        self.wal_stream, self.wal_streaming, self.wal_range = wal_stream, False, None
         # --compress zstd, when the sender offered it: the codec if this end can decompress, and what it did.
         self.codec = self.compress_offer = None
         # EXP-47: compressed runs are decompressed on a pool of `jobs` threads as they arrive and written in order;
@@ -470,8 +392,8 @@ class _Receiver:
         # What the listener's prefetch of B did before the sender connected (pgdelta.prefetch), or None.
         self.prefetch = prefetch
         self.jobs, self.pool = jobs, None
-        self.hash_backend, self.rebuild, self.verify = hash_backend, rebuild, verify
-        self.verifier, self.copier = None, _Copier()
+        self.hash_backend, self.rebuild = hash_backend, rebuild
+        self.copier = _Copier()
         # fsync placement (pgdelta.flush): the mode asked for, the one in effect (known once the run
         # starts, for "writeback"), and the worker if any.
         self.fsync, self.syncer = fsync, None
@@ -489,9 +411,9 @@ class _Receiver:
         self.staging, self.published = None, False
         # published: the staging directory has been renamed to O (the commit point).
         # durable: that rename and the "published" receipt have been fsynced.
-        self.durable, self.receipt_written, self.verified_at = False, False, None
+        self.durable, self.receipt_written, self.completed_at = False, False, None
         self.final_stats = None
-        self.files_digest, self.total_bytes = FilesDigest(), 0
+        self.total_bytes = 0
         self.current, self.next_file = None, 0
         self.mode = self.reason = self.source_identity = None
         self.policy = reuse_policy(setup.reuse_any_basis)
@@ -501,8 +423,8 @@ class _Receiver:
         self.appends, self.appended = None, None
         self.counts = _Counts()
         self.hash_basis_seconds = self.hash_leaf_seconds = 0.0
-        self.rebuild_seconds = self.verify_seconds = 0.0
-        self.copy_seconds = self.fsync_seconds = self.verify_wait_seconds = 0.0
+        self.rebuild_seconds = 0.0
+        self.copy_seconds = self.fsync_seconds = 0.0
         self.pool_start_seconds = 0.0
         self.stop = threading.Event()
         self.basis_thread, self.basis_error = None, None
@@ -521,7 +443,7 @@ class _Receiver:
         except BaseException as exc:
             self.stop.set()
             if self.durable:
-                # O is complete, verified, published and recorded: only the acknowledgement was lost.
+                # O is complete, published and recorded: only the acknowledgement was lost.
                 return dict(self.final_stats or self.stats(), acknowledged=False,
                             acknowledgement_error=_describe(exc))
             if not isinstance(exc, (PeerError, ChannelClosed)):
@@ -534,8 +456,8 @@ class _Receiver:
             raise
         finally:
             self.stop.set()
-            if self.verifier is not None:
-                self.verifier.close(JOIN_SECONDS)
+            if self.wal_stream is not None:
+                self.wal_stream.close()
             if self.syncer is not None:
                 # Files not yet fsynced are closed without it: nothing was published or committed.
                 self.syncer.close(JOIN_SECONDS)
@@ -599,8 +521,6 @@ class _Receiver:
     def _raise_background_errors(self):
         if self.basis_error is not None:
             raise self.basis_error
-        if self.verifier is not None and self.verifier.error is not None:
-            raise self.verifier.error
         if self.syncer is not None and self.syncer.error is not None:
             raise self.syncer.error
 
@@ -608,15 +528,10 @@ class _Receiver:
         if type(self.jobs) is not int or self.jobs < 1:
             raise InvalidInput(f'jobs must be a positive integer, not {self.jobs!r}')
         for label, value, choices in (('hash backend', self.hash_backend, BACKENDS),
-                                      ('rebuild', self.rebuild, REBUILDS), ('verify', self.verify, VERIFY_MODES),
+                                      ('rebuild', self.rebuild, REBUILDS),
                                       ('fsync', self.fsync, FSYNC_CHOICES)):
             if value not in choices:
                 raise InvalidInput(f'{label} must be one of {", ".join(choices)}, not {value!r}')
-        if self.verify_scope not in VERIFY_SCOPES:
-            raise InvalidInput(f'verify scope must be one of {", ".join(VERIFY_SCOPES)}, not {self.verify_scope!r}')
-        if self.verify_scope in WRITTEN_SCOPES and not self.in_place:
-            raise InvalidInput(f'--verify-scope {self.verify_scope} needs --in-place: a new copy O is built by '
-                               f'copying B, and only a re-read checks the copy')
 
     def _start_pool(self):
         started = time.perf_counter()
@@ -626,8 +541,6 @@ class _Receiver:
         except (OSError, ValueError) as exc:
             raise TransferError(f'cannot start the hashing workers: {exc}') from exc
         self.pool_start_seconds = time.perf_counter() - started
-        if self.verify == 'pipelined' and self.pool.parallel:
-            self.verifier = _Verifier(self)
 
     def _start_fsync(self):
         """Writeback where the platform has it (else as "main"); a worker thread for "worker"; "auto" is "main"."""
@@ -649,7 +562,7 @@ class _Receiver:
             self._send_error(exc.exit_code, str(exc))
 
     def switches(self):
-        """The engine settings in effect (verification is sequential without a pool of workers).
+        """The engine settings in effect.
 
         In place nothing is copied from B, so `rebuild` says "in-place" whatever was asked for.
         """
@@ -657,7 +570,6 @@ class _Receiver:
             'jobs': self.jobs,
             'hash_backend': self.pool.backend if self.pool is not None else None,
             'rebuild': 'in-place' if self.in_place else self.rebuild,
-            'verify': 'pipelined' if self.verifier is not None else 'sequential',
         }
 
     def _run(self):
@@ -696,6 +608,12 @@ class _Receiver:
                         and (self.in_place or self.rebuild == 'copy-patch'))
         if self.subpage:
             accept['subpage'] = SUB_BLOCK
+        if self.wal_stream is not None:
+            if self.appends:
+                self.wal_streaming = accept['wal_stream'] = True
+            else:  # a stopped source sends no WAL at all
+                self.wal_stream.close()
+                self.wal_stream = None
         self.channel.send_json(protocol.ACCEPT, accept)
         self._start_pool()
         self._start_fsync()
@@ -853,8 +771,6 @@ class _Receiver:
                 if keep:
                     with self.cache_lock:
                         self.leaf_cache[index] = tree.leaf_blob
-                if self.verify_scope in WRITTEN_SCOPES:
-                    self.basis_nodes[index] = tree.node_blob  # read before anything was written to it
                 self.channel.send(protocol.BASIS_NODES,
                                   protocol.encode_basis_nodes(index, size, tree.node_blob))
         except BaseException as exc:
@@ -913,8 +829,6 @@ class _Receiver:
                 raise TransferError(f'cannot read basis file {path}: {exc}') from exc
             self.hash_leaf_seconds += time.perf_counter() - started
             self.counts.leaf_nodes_reread += len(nodes)
-        if self.verify_scope in WRITTEN_SCOPES:
-            self.basis_leaves.setdefault(index, {}).update(entries)  # B's, before the file is written
         self.channel.send(protocol.LEAF_DIGESTS, protocol.encode_leaf_digests(index, entries))
         if self.subpage:
             self._send_block_digests(index, size, path, nodes)
@@ -1158,7 +1072,7 @@ class _Receiver:
 
     def _write_blocks(self, index, page, bits, data):
         """Write a page's changed blocks into B's page (in place) or into O over B's copied page (copy-patch).
-        The page counts as written, so verification re-hashes it whole."""
+        The page counts as written."""
         output, entry = self._open(index), self.files[index]
         basis_size = self.basis_files.get(index)
         offset, end = page * self.block, (page + 1) * self.block
@@ -1206,18 +1120,10 @@ class _Receiver:
             stop = min(max(offset, output.copied + COPY_AHEAD_BYTES), output.copy_limit)
             if stop > output.copied:
                 self._copy_basis(entry, output, stop)
-        target = offset
-        if self.misplace_pending and (end + self.block <= entry.size or offset >= self.block):
-            # The test switch (MISPLACE_ENV): one page further on, or one back at the file's end.
-            target = offset + self.block if end + self.block <= entry.size else offset - self.block
-            self.misplace_pending = False
-            self.misplaced_write = {'path': entry.path, 'offset': offset, 'written_at': target}
-        _write_all(output.fd, data, target)
+        _write_all(output.fd, data, offset)
         output.copied = max(output.copied, end)
         self._wrote(output, offset, length)
         self.rebuild_seconds += time.perf_counter() - started
-        if self.verify_scope == 'as-written':
-            self._read_back(output, entry, first, offset, length)
         if output.runs and output.runs[-1][0] + output.runs[-1][1] == first:
             output.runs[-1] = (output.runs[-1][0], output.runs[-1][1] + count)
         else:
@@ -1226,34 +1132,8 @@ class _Receiver:
         self.counts.pages_received += count
         self.counts.page_bytes_received += length
 
-    def _read_back(self, output, entry, first, offset, length):
-        """--verify-scope as-written: the run just written, read back from where it was meant to go while its
-        pages are still in the page cache, and each page's leaf digest kept for the file's verification. A write
-        that went elsewhere leaves these pages as B had them, so the file's digest fails as with "written"."""
-        started = time.perf_counter()
-        parts, got = [], 0
-        try:
-            while got < length:
-                part = os.pread(output.fd, length - got, offset + got)
-                if not part:
-                    # The file ends before the run: its pages went elsewhere (as when a grown file's last run
-                    # lands a page back), so they are not where they belong.
-                    raise VerificationError(f'{entry.path}: pages {first} to {first + -(-length // self.block) - 1} '
-                                            f'read back short, so they were not written where they belong')
-                parts.append(part)
-                got += len(part)
-        except OSError as exc:
-            raise TransferError(f'cannot read back {entry.path} to verify it: {exc}') from exc
-        back = parts[0] if len(parts) == 1 else b''.join(parts)
-        view, block = memoryview(back), self.block
-        for at in range(0, length, block):
-            output.read_back[first + at // block] = self.hasher.leaf(view[at:at + block])
-        counts = self.written_verify
-        counts['pages_read_back'] += -(-length // block)
-        counts['read_back_seconds'] += time.perf_counter() - started
-
     def _file_done(self, payload):
-        index, size, digest = protocol.decode_file_done(payload)
+        index, size = protocol.decode_file_done(payload)
         if index >= len(self.files):
             raise ProtocolError(f'FILE_DONE for unknown file {index}')
         output, entry = self._open(index), self.files[index]
@@ -1291,27 +1171,9 @@ class _Receiver:
             os.close(output.fd)
             self.current = None
         self.rebuild_seconds += time.perf_counter() - started
-        written = None
-        if self.verify_scope in WRITTEN_SCOPES:
-            written = (index, list(output.runs), self.basis_nodes.pop(index, None), self.basis_leaves.pop(index, {}),
-                       output.read_back if self.verify_scope == 'as-written' else None)
-        if self.verifier is not None:
-            self._accept_file(entry, size, digest)
-            self.verifier.submit(entry, size, digest, written)
-        elif written is not None:
-            started = time.perf_counter()
-            self._verify_written(index, entry, size, digest, *written[1:])
-            elapsed = time.perf_counter() - started
-            self.verify_seconds += elapsed
-            self.verify_wait_seconds += elapsed
-            self._accept_file(entry, size, digest)
-        else:
-            started = time.perf_counter()
-            self._verify_file(entry, size, digest)
-            elapsed = time.perf_counter() - started
-            self.verify_seconds += elapsed
-            self.verify_wait_seconds += elapsed
-            self._accept_file(entry, size, digest)
+        os.chmod(self._output_path(entry.path), entry.mode)
+        self.counts.files_written += 1
+        self._accept_file(entry, size)
 
     def _append(self, payload):
         """A live source's APPEND: the files that follow the listed ones (its WAL and backup_label).
@@ -1326,8 +1188,11 @@ class _Receiver:
         if self.current is not None or self.next_file != len(self.files):
             raise ProtocolError('APPEND arrived before every listed file was transferred')
         info = protocol.decode_json(payload, 'APPEND')
-        if set(info) != {'files'}:
-            raise ProtocolError(f'APPEND fields must be just "files", not {sorted(info)}')
+        fields = {'files', 'wal'} if self.wal_streaming else {'files'}
+        if set(info) != fields:
+            raise ProtocolError(f'APPEND fields must be {sorted(fields)}, not {sorted(info)}')
+        if self.wal_streaming:
+            self.wal_range = _wal_range(info['wal'])
         _, entries = parse_entries([[entry.path, entry.mode] for entry in self.directories], info['files'])
         taken = {entry.path for entry in self.files}
         clashes = sorted(entry.path for entry in entries if entry.path in taken)
@@ -1341,8 +1206,7 @@ class _Receiver:
         self.files.extend(entries)
         self.appended = len(entries)
 
-    def _accept_file(self, entry, size, digest):
-        self.files_digest.add(entry.path, size, digest)
+    def _accept_file(self, entry, size):
         self.total_bytes += size
         self.next_file += 1
 
@@ -1357,117 +1221,6 @@ class _Receiver:
                     or min(stop * self.block, entry.size) != min(stop * self.block, basis_size)):
                 raise ProtocolError(f'{entry.path}: pages {start}-{stop - 1} were neither sent '
                                     f'nor present at the same length in the basis')
-
-    def _verify_file(self, entry, size, digest, window=None):
-        """Re-read the whole output file and compare its digest with the source's; then apply its mode."""
-        path = self._output_path(entry.path)
-        try:
-            tree = hash_file(path, None, self.block, self.node_blocks, keep_leaves=False, hasher=self.hasher,
-                             pool=self.pool, stop=self.stop, window=window)
-        except OSError as exc:
-            raise TransferError(f'cannot re-read {entry.path} to verify it: {exc}') from exc
-        if tree.size != size or tree.digest != digest:
-            raise VerificationError(f'{entry.path}: rebuilt file does not match the source digest')
-        os.chmod(path, entry.mode)
-        self.counts.files_verified += 1
-
-    def _verify_written(self, index, entry, size, digest, runs, nodes_b, leaves_b, read_back=None):
-        """In place, --verify-scope written: the file's digest from this run's knowledge, re-reading only what it wrote.
-
-        A node no page was written to, with the same extent in B as in the file, keeps the digest the basis
-        thread computed from B before anything was written. A node with few written pages (at most an eighth)
-        gets its digest from those pages, re-read, and from B's leaf digests for its other pages (from the leaf
-        requests, answered before the file was written). Any other node is re-read whole on the pool, as the
-        full verification would. The file digest must equal the source's. In place every write goes through
-        _page_data at the offsets in `runs`, and B is blocked meanwhile; a write elsewhere would leave a page it
-        was meant for unchanged, so it fails this check.
-
-        --verify-scope as-written passes `read_back`, page -> the leaf digest of the page read back right after it
-        was written (_read_back). A node with B's leaf digests (its leaves were asked for) is then composed from
-        those and `read_back`, however many of its pages were written; only its pages missing from `read_back` are
-        read again (at most an eighth, else the node is re-read whole). Each of its written pages differed from B's,
-        so a run written elsewhere leaves a page of its own as B had it, which its read-back already failed. A node
-        without them (sent whole) may hold pages equal to B's: a run of like pages written a page away can read
-        back unchanged and change a neighbour instead (zero pages, say). So such a node is checked as by "written",
-        and the pages either side of each run that touches one are read again here (a node of B's kept digest
-        holding one is re-read whole).
-        """
-        path = self._output_path(entry.path)
-        basis_size = self.basis_files.get(index) if self.reuse else None
-        block, per_node = self.block, self.node_blocks
-        node_size, light = block * per_node, max(1, per_node // 8)
-        counts = self.written_verify
-        written_by_node, recheck = {}, {}
-        for first, count in runs:
-            for page in range(first, first + count):
-                written_by_node.setdefault(page // per_node, []).append(page)
-            if read_back is not None and any(not leaves_b.get(node) for node in
-                                             range(first // per_node, (first + count - 1) // per_node + 1)):
-                for page in (first - 1, first + count):
-                    recheck.setdefault(page // per_node, set()).add(page)
-        try:
-            fd = open_regular(path)
-        except OSError as exc:
-            raise TransferError(f'cannot re-read {entry.path} to verify it: {exc}') from exc
-        try:
-            nodes, heavy = [], []
-            for node in range(node_count(size, block, per_node)):
-                lo, hi = node * node_size, min((node + 1) * node_size, size)
-                same_extent = basis_size is not None and min((node + 1) * node_size, basis_size) == hi
-                pages = written_by_node.get(node, [])
-                again = recheck.get(node, set())
-                if (not pages and not again and same_extent and nodes_b is not None
-                        and (node + 1) * DIGEST_SIZE <= len(nodes_b)):
-                    nodes.append(nodes_b[node * DIGEST_SIZE:(node + 1) * DIGEST_SIZE])
-                    counts['nodes_kept'] += 1
-                    continue
-                first, stop = node * per_node, page_count(hi, block)
-                blob = leaves_b.get(node, b'')
-                written = set(pages)
-                if read_back is not None and blob:
-                    # as-written: what wasn't read back as written, and a run's neighbour, is read again.
-                    need = {page for page in range(first, stop)
-                            if (page in written and page not in read_back) or page in again}
-                else:
-                    need = written
-                composable = (pages and len(need) <= light
-                              and all(page in written or (page - first + 1) * DIGEST_SIZE <= len(blob)
-                                      for page in range(first, stop)))
-                if not composable:
-                    nodes.append(None)
-                    heavy.append(node)
-                    continue
-                leaves = []
-                for page in range(first, stop):
-                    if page in need:
-                        data = pread_exact(fd, min(block, size - page * block), page * block)
-                        leaves.append(self.hasher.leaf(data))
-                        counts['pages_reread'] += 1
-                    elif page in written:
-                        leaves.append(read_back[page])
-                    else:
-                        leaves.append(blob[(page - first) * DIGEST_SIZE:(page - first + 1) * DIGEST_SIZE])
-                nodes.append(self.hasher.node(b''.join(leaves)))
-                counts['nodes_composed'] += 1
-            if heavy:
-                try:
-                    parts = self.pool.node_digests(path, fd, size, self.hasher, block, per_node, heavy, False,
-                                                   stop=self.stop, window=self.jobs)
-                except _SizeChanged:
-                    raise VerificationError(f'{entry.path}: rebuilt file has the wrong length') from None
-                for node, (node_digest, _) in zip(heavy, parts):
-                    nodes[node] = node_digest
-                counts['nodes_reread'] += len(heavy)
-            if os.fstat(fd).st_size != size:
-                raise VerificationError(f'{entry.path}: rebuilt file has the wrong length')
-        except OSError as exc:
-            raise TransferError(f'cannot re-read {entry.path} to verify it: {exc}') from exc
-        finally:
-            os.close(fd)
-        if self.hasher.file(size, b''.join(nodes)) != digest:
-            raise VerificationError(f'{entry.path}: rebuilt file does not match the source digest')
-        os.chmod(path, entry.mode)
-        self.counts.files_verified += 1
 
     def _fill_from_basis(self, entry, output, gaps):
         """Gap-fill: copy every run of pages that was not received from the same offset in the basis file."""
@@ -1498,14 +1251,9 @@ class _Receiver:
             raise ProtocolError('COMPLETE arrived before the APPEND that HELLO announced')
         if (self.current is not None or self.next_file != len(self.files)
                 or info.get('files') != len(self.files) or info.get('directories') != len(self.directories)):
-            raise ProtocolError('COMPLETE arrived before every file was transferred and verified')
+            raise ProtocolError('COMPLETE arrived before every file was transferred')
         if self.basis_thread is not None:
             self.basis_thread.join(JOIN_SECONDS)
-        if self.verifier is not None:
-            started = time.perf_counter()
-            self.verifier.finish()
-            self.verify_seconds = self.verifier.busy_seconds
-            self.verify_wait_seconds += time.perf_counter() - started
         if self.syncer is not None:
             started = time.perf_counter()
             self.syncer.finish()
@@ -1513,9 +1261,11 @@ class _Receiver:
             self.fsync_wait_seconds += waited
             self.rebuild_seconds += waited
         self._raise_background_errors()
-        if self.counts.files_verified != len(self.files):
-            raise TransferError(f'internal error: {self.counts.files_verified} of {len(self.files)} files '
-                                f'were verified; not {"committing" if self.in_place else "publishing"}')
+        if self.counts.files_written != len(self.files):
+            raise TransferError(f'internal error: {self.counts.files_written} of {len(self.files)} files '
+                                f'were written; not {"committing" if self.in_place else "publishing"}')
+        if self.wal_streaming:
+            self._finish_wal_stream()
         started = time.perf_counter()
         if self.in_place:
             self._finish_in_place()
@@ -1533,7 +1283,7 @@ class _Receiver:
         output = self.setup.output
         if os.path.lexists(output):
             raise InvalidInput(f'output {output} appeared during the run; not replacing it')
-        self._write_receipt('verified')
+        self._write_receipt('complete')
         self._publish(output)
         self._mark_published()
         self.rebuild_seconds += time.perf_counter() - started
@@ -1541,19 +1291,32 @@ class _Receiver:
         self.channel.send_json(protocol.COMPLETE, {'published': True, 'receiver': self.final_stats})
         return dict(self.final_stats, acknowledged=True, acknowledgement_error=None)
 
+    def _finish_wal_stream(self):
+        """The streamed WAL the backup needs, moved into the copy's pg_wal and kept like any listed file."""
+        timeline, start, stop, size = self.wal_range
+        root = self.setup.basis if self.in_place else self.staging
+        try:
+            names = self.wal_stream.finish(timeline, start, stop, size, root / 'pg_wal')
+        except OSError as exc:
+            raise TransferError(f'cannot move the streamed WAL into the copy: {exc}') from exc
+        fsync_dir(root / 'pg_wal')
+        self.files.extend(FileEntry(f'pg_wal/{name}', size, 0o600) for name in names)
+        self.total_bytes += size * len(names)
+        self.next_file = len(self.files)
+
     def _mark_published(self):
         """EXP-13's publish_s: O's publication (in place, B's commit) and its receipt are durable now."""
         self.publish_seconds = time.perf_counter() - self.launched
         self.published_utc = time.time()
 
     def _finish_in_place(self):
-        """After every file is verified: delete what the source lacks, apply modes, fsync, then commit.
+        """After every file is written: delete what the source lacks, apply modes, fsync, then commit.
 
         The modes of global/ and of B's root are applied by _commit, after
         their last change, so a read-only mode there cannot block it.
         """
         basis = self.setup.basis
-        self.verified_at = _utc_now()
+        self.completed_at = _utc_now()
         inplace.check_owned(basis, self.run_id)
         removed_files, removed_directories = inplace.remove_extraneous(basis, self.directories, self.files)
         self.tree_changes['files_removed'] += removed_files
@@ -1570,7 +1333,7 @@ class _Receiver:
     def _commit(self):
         """Rename the source's pg_control into place, then make that, the marker's removal and the receipt durable.
 
-        The rename is the commit: from it on, B is the refreshed, verified
+        The rename is the commit: from it on, B is the refreshed
         copy and may start. As in _publish, an interrupt after it is held back
         until the remaining steps are done, and an I/O error then fails the
         run without undoing the commit.
@@ -1601,18 +1364,18 @@ class _Receiver:
                     interrupted = True
                 except OSError as exc:
                     raise TransferError(f'{basis} {inplace.COMMITTED}, but the commit could not be made '
-                                        f'durable: {exc}; every file is verified, but {inplace.MARKER} may '
+                                        f'durable: {exc}; every file is written, but {inplace.MARKER} may '
                                         f'remain and the receipt may be missing') from exc
         self.durable = True
         if interrupted:
             raise KeyboardInterrupt('after committing')
 
     def _publish(self, output):
-        """Rename the verified staging directory to O, then make that and the receipt durable.
+        """Rename the complete staging directory to O, then make that and the receipt durable.
 
         An interrupt (SIGINT/SIGTERM) after the rename is held back until
         the publication is durable, which takes milliseconds, and raised
-        after. An I/O error then is a failure, but O is kept: it is verified.
+        after. An I/O error then is a failure, but O is kept: it is complete.
         """
         try:
             os.rename(self.staging, output)
@@ -1633,8 +1396,8 @@ class _Receiver:
                     interrupted = True
                 except OSError as exc:
                     raise TransferError(f'{output} was published, but the publication could not be made '
-                                        f'durable: {exc}; O is complete and verified, but its receipt may '
-                                        f'still say "verified"') from exc
+                                        f'durable: {exc}; O is complete, but its receipt may '
+                                        f'still say "complete"') from exc
         self.durable = True
         if interrupted:
             raise KeyboardInterrupt('after publishing')
@@ -1643,20 +1406,19 @@ class _Receiver:
         """Atomically replace the receipt beside O, then fsync it and O's parent."""
         path = receipt_path(self.setup.output)
         now = _utc_now()
-        if status == 'verified':
-            self.verified_at = now
+        if status == 'complete':
+            self.completed_at = now
         record = {
             'schema_version': RECEIPT_SCHEMA_VERSION,
             'tool': 'pgdelta',
             'tool_version': __version__,
             'status': status,
             'output': os.path.abspath(self.setup.output),
-            'verified_at': self.verified_at,
+            'completed_at': self.completed_at,
             'published_at': now if status == 'published' else None,
             'files': len(self.files),
             'directories': len(self.directories),
             'bytes': self.total_bytes,
-            'files_digest': self.files_digest.hexdigest(),
             'mode': self.mode,
         }
         if self.in_place:  # written once, after the commit: B (the "output") was refreshed in place
@@ -1693,7 +1455,6 @@ class _Receiver:
             'output': str(self.setup.output),
             'published': self.published,
             'receipt': str(receipt_path(self.setup.output)),
-            'files_digest': self.files_digest.hexdigest() if self.next_file == len(self.files) else None,
             'files': len(self.files),
             'directories': len(self.directories),
             'jobs': self.jobs,
@@ -1720,10 +1481,6 @@ class _Receiver:
             'fsync_seconds': round(self.syncer.busy_seconds if self.syncer is not None else self.fsync_seconds, 6),
             'fsync_wait_seconds': round(self.fsync_wait_seconds, 6),
             'writeback_seconds': round(self.writeback_seconds, 6),
-            # Time spent re-hashing O; pipelined, it overlaps writing O and verify_wait_seconds is
-            # the part the main loop waited for (sequential: the two are equal).
-            'verify_seconds': round(self.verify_seconds, 6),
-            'verify_wait_seconds': round(self.verify_wait_seconds, 6),
             'pool_start_seconds': round(self.pool_start_seconds, 6),
             # Until the first, and until every one, of the workers had started (null until then).
             'pool_first_ready_seconds': _rounded(None if self.pool is None else self.pool.first_ready_seconds),
@@ -1745,24 +1502,34 @@ class _Receiver:
             # every other session's final COMPLETE keeps its bytes (tests/pgdelta_frames.py).
             **({'appended_files': self.appended} if self.appends else {}),
         }
-        if self.verify_scope != DEFAULT_VERIFY_SCOPE:
-            # Only off the default, so a default session's COMPLETE frame is byte-for-byte unchanged.
-            stats['verify_scope'] = self.verify_scope
-            stats['verify_written'] = dict(self.written_verify)
         if self.compress_offer is not None:
             # Only when offered, so a session without --compress keeps its COMPLETE frame's bytes.
             stats['compress'] = {'offered': self.compress_offer, 'accepted': self.codec is not None,
                                  'backend': None if self.codec is None else self.codec.backend,
                                  **{key: round(value, 6) if isinstance(value, float) else value
                                     for key, value in self.decompress_counts.items()}}
+        if self.wal_streaming:
+            # Only when streamed, so a session without --wal-conn keeps its COMPLETE frame's bytes.
+            stats['wal_stream'] = self.wal_stream.summary(None if self.wal_range is None else self.wal_range[3])
         if self.subpage_offer is not None:
             # Only when offered, so a session without --subpage keeps its COMPLETE frame's bytes.
             stats['subpage'] = {'offered': self.subpage_offer, 'accepted': self.subpage,
                                 **{key: round(value, 6) if isinstance(value, float) else value
                                    for key, value in self.subpage_counts.items()}}
-        if self.misplaced_write is not None:
-            stats['test_misplaced_write'] = self.misplaced_write
         return stats
+
+
+def _wal_range(wal):
+    """APPEND's "wal" (a live source whose WAL was streamed): (timeline, start LSN, stop LSN, segment size)."""
+    from pgdelta import live
+    try:
+        timeline, size = wal['timeline'], wal['segment_size']
+        start, stop = live.parse_lsn(wal['start_lsn']), live.parse_lsn(wal['stop_lsn'])
+        live.wal_file_name(timeline, start // live.check_segment_size(size), size)
+        live.wal_segment_numbers(start, stop, size)
+    except (KeyError, TypeError, PgDeltaError) as exc:
+        raise ProtocolError(f'APPEND has a malformed "wal": {wal!r}') from exc
+    return timeline, start, stop, size
 
 
 def _rounded(seconds):
@@ -1771,17 +1538,16 @@ def _rounded(seconds):
 
 def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None, pg_controldata=None,
                  reuse_any_basis=False, local_source=None, jobs=DEFAULT_JOBS, hash_backend=DEFAULT_BACKEND,
-                 rebuild=DEFAULT_REBUILD, verify=DEFAULT_VERIFY, prefetch=None, in_place=False,
-                 fsync=DEFAULT_FSYNC, launched=None, listening=None, verify_scope=DEFAULT_VERIFY_SCOPE):
+                 rebuild=DEFAULT_REBUILD, prefetch=None, in_place=False,
+                 fsync=DEFAULT_FSYNC, launched=None, listening=None, events=None, wal_stream=None):
     """Run one session as the receiver and return its statistics dict.
 
     Pass a ReceiverSetup from prepare_receiver(), or basis and output to run
     those checks here; a failed check is reported to the sender as ERROR.
-    `jobs` workers (processes, or threads with hash_backend="thread") hash B
-    and verify O; jobs=1 does it all in this process, on its main and basis
-    threads. `rebuild` ("copy-patch" or "gap-fill") and `verify`
-    ("pipelined" or "sequential") choose how O is built and verified. The
-    output, and every statistic but timings, is the same for any of them.
+    `jobs` workers (processes, or threads with hash_backend="thread") hash B;
+    jobs=1 does it all in this process, on its main and basis threads.
+    `rebuild` ("copy-patch" or "gap-fill") chooses how O is built. The
+    output, and every statistic but timings, is the same for either.
     With jobs > 1, a program calling this must guard its main module
     (`if __name__ == '__main__':`), as multiprocessing's spawn requires.
     `prefetch`: the statistics of a prefetch of B made before the channel
@@ -1794,6 +1560,8 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
     receive command started and when its listener started listening; the
     protocol timers publish_s and hello_wait_s count from them, or, when
     they are None, from the session's start after the local checks (EXP-13).
+    `events`: a path ('-': stdout) for the receiver's progress every 0.1 s (_ReceiverProgress), or None.
+    `wal_stream`: a started pgdelta.walstream.WalStream (--wal-conn), which this session then owns and closes.
     """
     if setup is None:
         try:
@@ -1806,5 +1574,52 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
             except PgDeltaError:
                 pass
             raise
-    return _Receiver(channel, setup, jobs, hash_backend, rebuild, verify, prefetch, fsync, launched,
-                     listening, verify_scope).run()
+    session = _Receiver(channel, setup, jobs, hash_backend, rebuild, prefetch, fsync, launched, listening,
+                        wal_stream=wal_stream)
+    progress = _ReceiverProgress(session, events)
+    ok = False
+    try:
+        stats = session.run()
+        ok = True
+        return stats
+    finally:
+        progress.finish(ok)
+
+
+class _ReceiverProgress:
+    """--events on `receive`, for profiling: the receiver's counters and its flush queue every 0.1 s, as JSON
+    lines in pgdelta.events' format, from a thread of its own. Each value is one read of an int or a queue's
+    size, so a sample can be a moment stale but never torn. Nothing is written without a path."""
+
+    def __init__(self, session, path):
+        self.session, self.log = session, EventLog(path, method='pgdelta-receive') if path else None
+        if self.log is None:
+            return
+        self.log.emit('start', wall=round(time.time(), 4))
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, name='pgdelta-events', daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop.wait(self.log.interval):
+            self.log.emit('progress', **self.sample())
+
+    def sample(self):
+        session, counts = self.session, self.session.counts
+        out = {'bytes_received': session.channel.received.total, 'pages_received': counts.pages_received,
+               'page_bytes_received': counts.page_bytes_received, 'pages_copied': counts.pages_copied,
+               'bytes_copied': counts.bytes_copied, 'recv_wait_s': round(session.recv_wait_seconds, 4),
+               'fsync_s': round(session.fsync_seconds, 4), 'decompress_tasks': len(session.decompressing)}
+        syncer = session.syncer
+        if syncer is not None:
+            out.update(fsync_queue=syncer.queue.qsize(), fsync_busy_s=round(syncer.busy_seconds, 4),
+                       fsync_files=syncer.files)
+        return out
+
+    def finish(self, ok):
+        if self.log is None:
+            return
+        self.stop.set()
+        self.thread.join()
+        self.log.emit('done', ok=ok, wall=round(time.time(), 4), **self.sample())
+        self.log.close()

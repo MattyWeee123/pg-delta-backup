@@ -123,7 +123,7 @@ class GateTests(unittest.TestCase):
     def test_gate_docstring_says_it_is_an_efficiency_policy(self):
         text = ' '.join(gate.__doc__.split())
         self.assertIn('efficiency policy', text)
-        self.assertIn('verif', text)
+        self.assertIn('keyed digest equals', text)
 
     def test_missing_gate_field_is_full_mode(self):
         partial = {key: value for key, value in IDENTITY.items() if key != 'catalog_version'}

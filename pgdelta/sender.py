@@ -28,16 +28,16 @@ import os
 import threading
 import time
 
-from pgdelta import __version__, datadir, live, matching, protocol, subpage, transport, waits
+from pgdelta import __version__, datadir, inplace, live, manifest, matching, native, protocol, subpage, transport, waits
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
                             ProtocolError, TransferError, VerificationError)
-from pgdelta.hashing import (BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS, SUB_BLOCK, FilesDigest, Hasher,
+from pgdelta.hashing import (BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS, SUB_BLOCK, Hasher,
                              new_key, offer)
 from pgdelta.identity import check_major
 from pgdelta.inplace import COMMITTED
-from pgdelta.inventory import require_plain, scan
+from pgdelta.inventory import require_plain, scan, FileEntry
 from pgdelta.protocol import ChannelClosed
 from pgdelta.receiver import RECEIPT_SUFFIX
 from pgdelta.tree import (BACKENDS, DEFAULT_BACKEND, DEFAULT_JOBS, HashPool, hash_file, node_count, open_regular,
@@ -287,8 +287,43 @@ class _Job:
     basis_size: object = None
     plan: matching.NodePlan = field(default_factory=matching.NodePlan)
     entry: object = None
-    # Live: the digest of what the copy is made of, the pages sent as sent (pgdelta.live.composite_digest).
-    digest: object = None
+
+
+class _Unhashed:
+    """The stand-in tree of a live source's WAL or history file with no basis: sent whole, never hashed.
+
+    It is vetted before it is read as a planned one is (pgdelta.live.Reader.vet), and after it is sent it must
+    still be the same file at the same size (Reader.check_same)."""
+
+    def __init__(self, size, block, node_blocks):
+        self.size, self.block, self.node_blocks = size, block, node_blocks
+        self.page_count = -(-size // block)
+        self.node_count = node_count(size, block, node_blocks)
+        self.node_blob = bytes(self.node_count * DIGEST_SIZE)
+
+    def leaf(self, page):
+        return None
+
+
+# pg_basebackup's is_checksummed_file: every file under global/ or base/ but these has page checksums.
+NO_CHECKSUM_FILES = frozenset(('pg_control', 'pg_filenode.map', 'pg_internal.init', 'PG_VERSION'))
+RELSEG_BLOCKS = 131072  # 1 GiB of 8 KiB pages per relation segment file, when pg_controldata does not say
+# The native send loop (pgdelta.native.send_runs): bytes of runs per call. Between calls the sending thread sends
+# the planner's queued leaf requests, checks the inbox and looks ahead, so a batch of about 0.1 s keeps those prompt.
+NATIVE_BATCH_BYTES = 64 << 20
+NO_NATIVE_SEND_ENV = 'PGDELTA_NO_NATIVE_SEND'  # 1: the Python send path even with the native core built (A/B runs)
+CHECKSUM_FAILURES_SHOWN = 5  # as pg_basebackup's warnings
+
+
+def _checksum_segment(path):
+    """The segment number of a file with page checksums (its .N suffix, 0 without one), or None."""
+    if not path.startswith(('global/', 'base/')):
+        return None
+    name = path.rpartition('/')[2]
+    if name in NO_CHECKSUM_FILES:
+        return None
+    _, dot, suffix = name.partition('.')
+    return int(suffix) if dot and suffix.isdigit() else 0
 
 
 class _ReadAhead:
@@ -298,9 +333,9 @@ class _ReadAhead:
     count, bytes) in the order they are sent."""
 
     def __init__(self, reader, runs, threads, window, block):
-        self.reader, self.runs, self.block, self.window = reader, iter(runs), block, window
+        self.reader, self.queue, self.block, self.window = reader, deque(runs), block, window
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix='pgdelta-read')
-        self.pending, self.handles, self.inflight, self.exhausted = deque(), {}, 0, False
+        self.pending, self.handles, self.inflight = deque(), {}, 0
         self.wait_seconds, self.reads = 0.0, 0
         try:
             self._fill()
@@ -308,22 +343,27 @@ class _ReadAhead:
             self.close()
             raise
 
+    def add(self, runs):
+        """More runs, read after those already queued (the next file's, in one pipeline across files)."""
+        self.queue.extend(runs)
+        self._fill()
+
     def _fill(self):
-        while not self.exhausted and (self.inflight < self.window or not self.pending):
-            try:
-                index, entry, first, count, length = next(self.runs)
-            except StopIteration:
-                self.exhausted = True
-                return
+        while self.queue and (self.inflight < self.window or not self.pending):
+            index, entry, first, count, length = self.queue.popleft()
             handle = self.handles.get(index)
             if handle is None:
                 handle = self.handles[index] = self.reader.open(entry)
-            future = self.pool.submit(handle.read, first * self.block, length)
+            future = self.pool.submit(self._read, handle, first, length)
             self.pending.append((index, first, count, length, future))
             self.inflight += length
 
+    def _read(self, handle, first, length):
+        return handle.read(first * self.block, length)
+
     def next(self, index, first):
-        """The next run's bytes; it must be file `index`'s run starting at page `first`."""
+        """The next run's bytes; it must be file `index`'s run starting at
+        page `first`."""
         if not self.pending:
             raise TransferError('read-ahead ran out of runs')
         run_index, run_first, _, length, future = self.pending.popleft()
@@ -473,6 +513,17 @@ class _Planner:
                 raise self.error
             raise TransferError('hashing ahead ended before every file was planned')
 
+    def ready(self):
+        """The next planned job if there is one now, without taking it or waiting (_Sender._look_ahead)."""
+        with self.cond:
+            return self.jobs[0] if self.jobs else None
+
+    def take_ready(self, job):
+        with self.cond:
+            if not self.jobs or self.jobs[0] is not job:
+                raise TransferError('internal error: the planned job looked ahead at is no longer next')
+            self.jobs.popleft()
+
     def sent(self, job):
         with self.cond:
             self.ahead -= job.entry.size
@@ -496,7 +547,9 @@ class _Sender:
         # _send_files calls); what all its planners did.
         self.hash_ahead, self.planner = hash_ahead, None
         self.hash_ahead_counts = {'bytes': hash_ahead, 'room_wait_seconds': 0.0, 'plan_wait_seconds': 0.0,
-                                  'most_ahead_bytes': 0, 'read_ahead_reads': 0, 'read_ahead_wait_seconds': 0.0}
+                                  'most_ahead_bytes': 0, 'read_ahead_reads': 0, 'read_ahead_wait_seconds': 0.0,
+                                  # files whose reads began while the file before them was still being sent
+                                  'files_looked_ahead': 0}
         # --read-ahead: with --hash-ahead, the pages each file sends are read on this many threads ahead of sending (0:
         # one run at a time in the sending thread).
         self.read_ahead = read_ahead
@@ -521,6 +574,13 @@ class _Sender:
         self.live_timeout = live.DEFAULT_TIMEOUT if live_timeout is None else live_timeout
         self.checkpoint = checkpoint
         self.live = self.reader = self.watch = None
+        self.wal_streamed = False  # ACCEPT "wal_stream": the receiver streams the WAL (pgdelta.walstream)
+        # --hash-ahead with --read-ahead: one read-ahead for every file, and the next file's pages, looked ahead at.
+        self.shared_ahead, self.prepared = None, None
+        # pg_basebackup's check of the pages it sends, for a live source with data checksums (_start_checksums).
+        self.checksums, self.checksum_library, self.blocks_per_segment = None, None, None
+        # The native send loop for a live source's data files (_native_out), and what it did.
+        self.native_send, self.native_counts = None, None
         self.appended = []
         # Whether the receiver refreshes B in place (from ACCEPT; null until it arrives).
         self.in_place = None
@@ -543,12 +603,16 @@ class _Sender:
         self.nodes = dict.fromkeys(('total', 'matched', 'descended', 'sent_whole'), 0)
         self.high_churn_files = 0
         self.file_count = None
-        self.files_digest = FilesDigest()
         self.hash_source = 0.0
         self.bytes_done = 0           # bytes of S's files finished: --events' bytes_read
         self.events_path = None       # --events: progress for python -m viz, from a thread of its own
         self.events = self._events_stop = self._events_thread = None
         self.protocol_started = self.protocol_seconds = None
+        # For profiling: the phase the sender is in, each phase's wall-clock start, the time pg_backup_start took
+        # (live), and the read-ahead of the file being sent, sampled with each progress event.
+        self.phase, self.phases = 'setup', [['setup', round(time.time(), 4)]]
+        self.live_start_seconds = None
+        self.ahead_now = None
 
     def run(self):
         try:
@@ -651,8 +715,17 @@ class _Sender:
             if self.identity is None:
                 self.identity = self.selection.identity
         elif self.source_kind == 'live':
+            self._mark('backup_start')
+            started = time.perf_counter()
             self._begin_live()
+            self.live_start_seconds = round(time.perf_counter() - started, 4)
         self.block = self._resolve_block()
+        if self.live is not None:
+            self._start_checksums()
+            if os.environ.get(NO_NATIVE_SEND_ENV) != '1' and native.load() is not None:
+                self.native_send = native.load()
+                self.native_counts = dict.fromkeys(('files', 'batches', 'frames', 'bytes'), 0)
+                self.native_counts.update(dict.fromkeys(('call_s', 'read_s', 'check_s', 'write_s'), 0.0))
         protocol.check_parameters(self.block, self.node_blocks, InvalidInput)
         if self.high_churn is not None and not 0 <= self.high_churn <= 1:
             raise InvalidInput('high_churn_node_fraction must be between 0 and 1')
@@ -733,30 +806,46 @@ class _Sender:
         self.in_place = accept.get('in_place', False)
         if type(self.in_place) is not bool:
             raise ProtocolError('ACCEPT in_place must be true or false')
+        # The receiver streams the WAL itself (pgdelta.walstream): only a live source sends WAL at all.
+        self.wal_streamed = accept.get('wal_stream', False)
+        if self.wal_streamed not in (False, True) or (self.wal_streamed and self.live is None):
+            raise ProtocolError('ACCEPT wal_stream must be true or false, and true only for a live source')
         self.mode = 'reuse' if self.reuse else 'full'
         self.max_run = max(1, RUN_BYTES // self.block)
         self.max_request = protocol.max_nodes_per_request(self.node_blocks)
+        self._mark('files')
         self._send_files(inventory.files, 0)
         if self.live is not None:
             # Every listed file has been sent: end backup mode, then send the WAL it needs and its backup_label.
-            self._end_live(len(inventory.files))
+            self._mark('backup_stop')
+            self._end_live(len(inventory.files), inventory.files)
         elif self.selection is not None:
             # A server started on the data directory meanwhile: fail before the receiver publishes.
             datadir.check_unchanged(self.source, self.pg_controldata, self.selection)
         self._send_json(protocol.COMPLETE, {'files': self.file_count, 'directories': self.directory_count})
+        self._mark('receiver_finish')
         try:
             final = self.inbox.wait(lambda: self.inbox.complete, 'COMPLETE', 'complete')
+            if self.live is not None and self.wal_streamed:
+                # The receiver has the WAL it streamed: the slot that kept it may go now.
+                self.live.finish()
+                self.watch.stop()
         except ChannelClosed as exc:
             raise ChannelClosed(f'{exc}. Every file was sent, so the receiver may have published the output '
                                 f'anyway: check its log and the receipt beside the output '
-                                f'(<output>{RECEIPT_SUFFIX}), whose files_digest should equal this run\'s '
-                                f'statistics') from exc
+                                f'(<output>{RECEIPT_SUFFIX})') from exc
         self.protocol_seconds = time.perf_counter() - self.protocol_started
         self.inbox.join(JOIN_SECONDS)
         if final.get('published') is not True:
             raise ProtocolError('receiver finished without confirming publication')
         receiver = final.get('receiver')
         self.receiver_stats = receiver if isinstance(receiver, dict) else None
+        if self.checksums is not None and self.checksums['failures']:
+            # As pg_basebackup: the copy is complete and kept, and the run fails.
+            shown = ', '.join(f'{path} block {block}' for path, block in self.checksums['first_failures'])
+            kept = f'B {inplace.COMMITTED}' if self.in_place else 'the copy was published'
+            raise VerificationError(f'checksum verification failed for {self.checksums["failures"]} page(s) sent '
+                                    f'(first: {shown}); {kept} and kept, as pg_basebackup keeps its copy')
         return self.stats('complete', 0, None)
 
     def _start_hashing(self, key):
@@ -781,13 +870,25 @@ class _Sender:
         --hash-ahead, hashed on the planner's thread up to hash_ahead bytes ahead (_Planner)."""
         if self.hash_ahead:
             self.planner, finished = _Planner(self, entries, first_index, self.hash_ahead), False
+            if self.read_ahead and not self.subpage_used:
+                self.shared_ahead = _ReadAhead(self.reader or _FileReader(self._source_file), [], self.read_ahead,
+                                               READ_AHEAD_BYTES, self.block)
             try:
                 for _ in range(len(entries)):
-                    job = self.planner.take()
-                    self._finish(job)
+                    if self.prepared is not None:
+                        job, prepared = self.prepared
+                        self.prepared = None
+                    else:
+                        job, prepared = self.planner.take(), None
+                    self._finish(job, prepared)
                     self.planner.sent(job)
                 finished = True
             finally:
+                ahead, self.shared_ahead, self.prepared = self.shared_ahead, None, None
+                if ahead is not None:
+                    ahead.close()
+                    self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
+                    self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
                 planner, self.planner = self.planner, None
                 # Every file planned: the thread has ended. After a failure it may be hashing or waiting for the
                 # receiver; it is a daemon and stops at its next check, so the failure is reported now.
@@ -843,20 +944,54 @@ class _Sender:
         if self.identity is None:
             self.identity = self.selection.identity
 
-    def _end_live(self, first_index):
-        """pg_backup_stop, then the WAL segments, history files and backup_label, appended; then drop the slot."""
+    def _end_live(self, first_index, listed=()):
+        """pg_backup_stop, then the WAL segments, history files and backup_label, appended; then drop the slot.
+
+        When the receiver streams the WAL (ACCEPT "wal_stream"), the segments are left out: APPEND gives their
+        range instead, and the slot is dropped only once the receiver's COMPLETE says it has them.
+        """
         entries = self.live.stop()
+        wal = None
+        if self.wal_streamed:
+            segments = {f'{live.WAL_DIRECTORY}/{name}' for _, name in self.live.wal}
+            entries = [entry for entry in entries if entry.path not in segments]
+            wal = {'timeline': self.live.timeline, 'start_lsn': live.format_lsn(self.live.start_lsn),
+                   'stop_lsn': live.format_lsn(self.live.stop_lsn), 'segment_size': self.live.segment_size}
         for entry in entries:
             if entry.path == live.BACKUP_LABEL:
                 self.reader.pin(entry.path, self.live.backup_label)
             else:
                 self.reader.hold(entry.path, self.live.segment_check(entry.path))
+        entries.append(self._manifest(listed, entries))
         self.appended = entries
         self.file_count += len(entries)
-        self._send_json(protocol.APPEND, {'files': [[entry.path, entry.size, entry.mode] for entry in entries]})
+        append = {'files': [[entry.path, entry.size, entry.mode] for entry in entries]}
+        if wal is not None:
+            append['wal'] = wal
+        self._send_json(protocol.APPEND, append)
         self._send_files(entries, first_index)
-        self.live.finish()
-        self.watch.stop()  # the slot is dropped: waiting on the receiver from here on holds nothing on the source
+        if not self.wal_streamed:
+            self.live.finish()
+            self.watch.stop()  # the slot is dropped: waiting on the receiver from here on holds nothing on the source
+
+    def _manifest(self, listed, appended):
+        """backup_manifest, as pg_basebackup --manifest-checksums=NONE writes it (pgdelta.manifest): every file
+        of the copy outside pg_wal, the WAL range it needs. Its entry, pinned for sending."""
+        files, now = [], time.time()
+        for entry in [*listed, *appended]:
+            if entry.path.startswith(f'{live.WAL_DIRECTORY}/'):
+                continue
+            try:
+                mtime = os.stat(self.source / entry.path).st_mtime
+            except OSError:
+                mtime = now  # backup_label, or a file gone since it was read
+            files.append((entry.path, entry.size, mtime))
+        data = manifest.build(self.live.server['version'], self.live.identity['system_identifier'], files,
+                              self.live.timeline, live.format_lsn(self.live.start_lsn),
+                              live.format_lsn(self.live.stop_lsn))
+        self.reader.pin(manifest.NAME, data)
+        label = next(entry for entry in appended if entry.path == live.BACKUP_LABEL)
+        return FileEntry(manifest.NAME, len(data), label.mode)
 
     def _source_file(self, path):
         """The file read for the listed `path` (datadir: an unlogged relation's main fork is its init fork)."""
@@ -867,6 +1002,12 @@ class _Sender:
         differ. On the planner's thread (--hash-ahead) the leaf requests go into `requests`, for the sending thread
         to send, and the wait for B's digests is quiet."""
         started = time.perf_counter()
+        if self.reader is not None and entry.path in self.reader.strict and self.basis_sizes.get(index) is None:
+            # A live source's WAL or history file, sent whole: hashed once, as it is sent (_Unhashed).
+            self.reader.vet(entry)
+            job = _Job(index, entry.path, _Unhashed(entry.size, self.block, self.node_blocks), None, entry=entry)
+            job.plan.whole = list(range(job.tree.node_count))
+            return job
         try:
             if self.reader is not None:  # live: always entry.size bytes (pgdelta.live.Reader)
                 tree = self.reader.hash(entry)
@@ -904,8 +1045,67 @@ class _Sender:
         while planner is not None and planner.requests:
             self._send(protocol.LEAF_REQUEST, planner.requests.popleft())
 
-    def _finish(self, job):
+    def _finish(self, job, prepared=None):
+        """Send a planned file's differing pages, then FILE_DONE. `prepared`: (pages, old blocks, read-ahead)
+        when _look_ahead worked them out while the previous file was sent."""
         self._send_requests()
+        tree = job.tree
+        if prepared is None:
+            pages, old = self._job_pages(job)
+            ahead = self._read_ahead_for(job, pages)
+        else:
+            pages, old, ahead = prepared
+        self.ahead_now = ahead
+        try:
+            if self.reader is not None:
+                sent_bytes = self._send_live_pages(job, pages, old, ahead) if pages else 0
+            else:
+                sent_bytes = self._send_pages(job, pages, old, ahead) if pages else 0
+        finally:
+            self.ahead_now = None
+            if ahead is not None and ahead is self.shared_ahead:
+                ahead.done(job.index)
+            elif ahead is not None:
+                ahead.close()
+                self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
+                self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
+        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size))
+        self._count(job, len(pages), sent_bytes)
+
+    def _leaves_ready(self, job):
+        """Whether every leaf digest of B that `job`'s pages need has arrived."""
+        leaves = self.inbox.leaves
+        return all((job.index, node) in leaves for node in job.plan.descend)
+
+    def _look_ahead(self):
+        """While a file is sent: once the next planned file's pages are known (its leaf digests from B have all
+        arrived), its runs join the shared read-ahead, so reading goes on past the end of this file."""
+        if self.shared_ahead is None or self.prepared is not None or self.planner is None:
+            return
+        job = self.planner.ready()
+        if job is None or not self._leaves_ready(job):
+            return
+        self.planner.take_ready(job)
+        pages, old = self._job_pages(job)
+        self.prepared = (job, (pages, old, self._read_ahead_for(job, pages)))
+        self.hash_ahead_counts['files_looked_ahead'] += 1
+
+    def _read_ahead_for(self, job, pages):
+        """The read-ahead for a planned file's pages: the shared one, fed its runs; else one of its own."""
+        if not pages or self.planner is None or not self.read_ahead or self._native_out(job) is not None:
+            return None  # (the native send loop reads its runs on threads of its own)
+        # Hashing ran ahead, so these pages may have left the page cache: read them on read_ahead threads.
+        tree = job.tree
+        runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
+                for first, count in matching.runs(pages, self.max_run)]
+        if self.shared_ahead is not None:
+            self.shared_ahead.add(runs)
+            return self.shared_ahead
+        return _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead, READ_AHEAD_BYTES,
+                          self.block)
+
+    def _job_pages(self, job):
+        """(sorted pages of `job` to send, B's old blocks or None): B's leaf digests waited for and compared."""
         tree, plan = job.tree, job.plan
         pages, blocks = [], {}
         for node in plan.descend:
@@ -920,28 +1120,7 @@ class _Sender:
         for node in plan.whole:
             pages += matching.node_pages(tree, node)
         pages.sort()
-        old = self._old_blocks(job, blocks) if self.subpage_used else None
-        ahead = None
-        if pages and self.planner is not None and self.read_ahead:
-            # Hashing ran ahead, so these pages may have left the page cache: read them on read_ahead threads.
-            runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
-                    for first, count in matching.runs(pages, self.max_run)]
-            ahead = _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead,
-                               READ_AHEAD_BYTES, self.block)
-        try:
-            if self.reader is not None:
-                sent_bytes = self._send_live_pages(job, pages, old, ahead) if pages else 0
-            else:
-                sent_bytes = self._send_pages(job, pages, old, ahead) if pages else 0
-        finally:
-            if ahead is not None:
-                ahead.close()
-                self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
-                self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
-        digest = job.digest or tree.digest
-        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size, digest))
-        self.files_digest.add(job.path, tree.size, digest)
-        self._count(job, len(pages), sent_bytes)
+        return pages, (self._old_blocks(job, blocks) if self.subpage_used else None)
 
     def _block_digests(self, job, node, basis_pages):
         """B's block digests for the pages of `node` (--subpage), checked against the pages B has there."""
@@ -966,7 +1145,7 @@ class _Sender:
         return old
 
     def _send_pages(self, job, pages, old=None, ahead=None):
-        """`ahead`, a _ReadAhead of exactly these runs (--hash-ahead with --read-ahead), reads them instead."""
+        """`ahead`, a _ReadAhead holding these runs next (--hash-ahead with --read-ahead), reads them instead."""
         sent = 0
         try:
             fd = open_regular(self._source_file(job.path))
@@ -984,53 +1163,166 @@ class _Sender:
                 self._send_requests()
                 self._send_run(job.index, first, data, old)
                 sent += length
+                self._look_ahead()
             self._drain_runs()
         finally:
             os.close(fd)
         return sent
 
     def _send_live_pages(self, job, pages, old=None, ahead=None):
-        """Live: send the pages as read now, each hashed again, and keep the digest of what was sent in job.digest.
-
-        A page may have changed since the file was hashed; the copy is made of
-        these bytes, so FILE_DONE carries the digest of the file with them in
-        place (pgdelta.live.composite_digest), and the receiver verifies that.
-        A file held strictly (the WAL and history files) must not change at
-        all: a page of it that differs fails the run.
+        """Live: send the pages as read now. A page may have changed since the file was hashed; the copy is made
+        of these bytes, and WAL replay repairs any page changed after the backup started. Nothing is re-hashed
+        (owner decision, December 1, 2026). A WAL or history file sent whole must still be the same file at the
+        same size afterwards (Reader.check_same).
         """
-        sent, changed, tree, block = 0, {}, job.tree, self.block
-        strict = job.path in self.reader.strict
+        sent, tree, block = 0, job.tree, self.block
+        once = isinstance(tree, _Unhashed)
         try:
             handle = self.reader.open(job.entry)
         except OSError as exc:
             raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
+        out_fd = self._native_out(job)
+        if out_fd is not None:
+            try:
+                return self._send_live_native(job, pages, handle)
+            finally:
+                handle.close()
         try:
             for first, count in matching.runs(pages, self.max_run):
                 offset = first * block
                 length = min(count * block, tree.size - offset)
                 try:
                     data = handle.read(offset, length) if ahead is None else ahead.next(job.index, first)
+                    if self.checksum_library is not None and not once:
+                        data = self._check_pages(job.path, handle, first, data)
                 except OSError as exc:
                     raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
-                view = memoryview(data)
-                for page in range(first, first + count):
-                    leaf = self.hasher.leaf(view[(page - first) * block:(page - first + 1) * block])
-                    if leaf != tree.leaf(page):
-                        if strict:
-                            raise VerificationError(f'{job.path} changed after it was hashed (page {page}): WAL '
-                                                    f'must not change once pg_backup_stop has returned')
-                        changed[page] = leaf
                 self.inbox.check()
                 self._send_requests()
                 self._send_run(job.index, first, data, old)
                 sent += length
+                self._look_ahead()
             self._drain_runs()
         finally:
             handle.close()
-        if changed:
-            self.reader.counts['pages_changed_after_hash'] += len(changed)
-            job.digest = live.composite_digest(tree, self.hasher, changed)
+        if once:
+            self.reader.check_same(job.entry)
+            self.reader.counts['files_sent_whole'] += 1
         return sent
+
+    def _native_out(self, job):
+        """The stream's descriptor when this file's pages go through the native send loop, else None: a live data
+        file (not WAL, a history file or a file held in memory), sent plainly (no --compress, no --subpage), with the
+        native core built and frames written straight to the stream (no TLS)."""
+        if (self.native_send is None or self.codec is not None or self.subpage_used or isinstance(job.tree, _Unhashed)
+                or job.path in self.reader.strict or job.path in self.reader.pinned):
+            return None
+        return self.channel.raw_fd()
+
+    def _send_live_native(self, job, pages, handle):
+        """A live data file's pages through the native send loop (pgdelta.native.send_runs, December 1): each batch
+        of runs is read, checked (page checksums, pg_basebackup's rules) and written as PAGE_DATA frames in one call,
+        so the sending thread does not come back to Python between runs. The frames are those _send_run writes."""
+        tree, block, counts = job.tree, self.block, self.native_counts
+        runs = [(first, min(count * block, tree.size - first * block))
+                for first, count in matching.runs(pages, self.max_run)]
+        segment = _checksum_segment(job.path) if self.checksum_library is not None else None
+        base = (segment or 0) * (self.blocks_per_segment or RELSEG_BLOCKS)
+        sent, start = 0, 0
+        counts['files'] += 1
+        while start < len(runs):
+            stop, size = start, 0
+            while stop < len(runs) and (stop == start or size + runs[stop][1] <= NATIVE_BATCH_BYTES):
+                size += runs[stop][1]
+                stop += 1
+            batch, result = runs[start:stop], {}
+            self.inbox.check()
+            self._send_requests()
+
+            def write(fd):
+                result.update(native.send_runs(self.native_send, handle.fd, fd, job.index, block, batch,
+                                               check=segment is not None, checksum_base=base,
+                                               skip_lsn=self.live.start_lsn or 0, window=READ_AHEAD_BYTES,
+                                               threads=self.read_ahead or 2))
+                error = None
+                if result['err'] and result['err_stage'] != 1:  # a read failure leaves the stream whole
+                    error = f"{os.strerror(result['err'])} ({native.ERR_STAGES.get(result['err_stage'])})"
+                return result['frames'], result['bytes'], error
+
+            started = time.perf_counter()
+            self.channel.send_raw(write, protocol.PAGE_DATA, f'PAGE_DATA for {job.path}')
+            counts['call_s'] += time.perf_counter() - started
+            self.waits.sent(True, result['write_s'])
+            for key in ('frames', 'bytes'):
+                counts[key] += result[key]
+            for key in ('read_s', 'check_s', 'write_s'):
+                counts[key] += result[key]
+            counts['batches'] += 1
+            sent += result['bytes'] - result['frames'] * (protocol.HEADER.size + protocol.PAGE_HEAD_SIZE)
+            if segment is not None:
+                self._add_check((result['pages_checked'], result['pages_skipped'],
+                                 [[job.path, b] for b in result['failed_blocks']]), result['failures'])
+            if result['err']:  # stage 1: reading the source failed
+                raise TransferError(f"cannot read source file {job.path}: {os.strerror(result['err'])}")
+            start = stop
+            self._look_ahead()
+        return sent
+
+    def _add_check(self, check, failures=None):
+        """A run's (or a batch's) check added to the counts; `failures`, when given, counts more than are listed."""
+        checked, skipped, failed = check
+        counts = self.checksums
+        counts['pages_checked'] += checked
+        counts['pages_skipped'] += skipped
+        counts['failures'] += len(failed) if failures is None else failures
+        room = CHECKSUM_FAILURES_SHOWN - len(counts['first_failures'])
+        counts['first_failures'] += failed[:max(0, room)]
+
+    def _start_checksums(self):
+        """pg_basebackup's check of the pages it sends (src/backend/backup/basebackup.c), when the cluster has
+        data checksums: done in one native call per run (pgdelta.native), so only with the native core built."""
+        identity = self.identity or {}
+        self.checksums = {'checked': False, 'reason': None, 'pages_checked': 0, 'pages_skipped': 0,
+                          'failures': 0, 'first_failures': []}
+        if not identity.get('data_checksum_version'):
+            self.checksums['reason'] = 'the cluster has no data checksums'
+        elif self.block != native.BLCKSZ:
+            self.checksums['reason'] = f'block size {self.block}, not {native.BLCKSZ}'
+        elif native.load() is None:
+            self.checksums['reason'] = 'the native core is not built (python -m pgdelta.native)'
+        else:
+            self.checksum_library = native.load()
+            self.blocks_per_segment = identity.get('blocks_per_segment') or RELSEG_BLOCKS
+            self.checksums['checked'] = True
+
+    def _check_pages(self, path, handle, first, data):
+        """A run's pages checked as pg_basebackup checks them: not a new page, nor one whose LSN is at or past the
+        backup's start (WAL replay restores those); a page that fails is read again once and checked again. The
+        run is sent with whatever was read last; a page that fails twice is counted (the copy fails at the end)."""
+        segment = _checksum_segment(path)
+        block = self.block
+        whole = len(data) - len(data) % block
+        if segment is None or not whole:
+            return data
+        base, counts = segment * self.blocks_per_segment + first, self.checksums
+        pages = data if whole == len(data) else data[:whole]
+        failures, bad, skipped = native.checksum_pages(self.checksum_library, pages, base, self.live.start_lsn,
+                                                       max_bad=whole // block)
+        counts['pages_checked'] += whole // block - skipped
+        counts['pages_skipped'] += skipped
+        if not failures:
+            return data
+        data = bytearray(data)
+        for index in bad:
+            page = handle.read((first + index) * block, block)
+            again, _, _ = native.checksum_pages(self.checksum_library, page, base + index, self.live.start_lsn,
+                                                max_bad=1)
+            data[index * block:(index + 1) * block] = page
+            if again:
+                counts['failures'] += 1
+                if len(counts['first_failures']) < CHECKSUM_FAILURES_SHOWN:
+                    counts['first_failures'].append([path, base + index])
+        return bytes(data)
 
     def _send_run(self, index, first, data, old=None):
         """One run of pages: PAGE_DATA at once, or, with compression accepted, queued for the compressing pool.
@@ -1114,7 +1406,8 @@ class _Sender:
             return
         self.events = EventLog(self.events_path, method='pgdelta')
         self.events.emit('start', total_bytes=sum(entry.size for entry in inventory.files),
-                         files=len(inventory.files), chunk_size=self.block)
+                         files=len(inventory.files), chunk_size=self.block, wall=round(time.time(), 4),
+                         live_start_s=self.live_start_seconds)
         self._events_stop = threading.Event()
 
         def sample():
@@ -1127,7 +1420,38 @@ class _Sender:
     def _progress(self):
         return {'bytes_read': self.bytes_done, 'bytes_sent': self.channel.sent.total,
                 'chunks_same': self.pages['reused'], 'chunks_changed': self.pages['sent'], 'chunks_new': 0,
-                'files_done': self.files['total']}
+                'files_done': self.files['total'], 'phase': self.phase, 'pipe': self._pipeline()}
+
+    def _mark(self, phase):
+        """Enter `phase`, recording its wall-clock start (the bench lines it up with the other machines' samples)."""
+        self.phase = phase
+        self.phases.append([phase, round(time.time(), 4)])
+
+    def _pipeline(self):
+        """For profiling: how full each queue between the sender's stages is, and the waits so far. Read from the
+        events thread without locks; each value is one read of an int or a deque's length, so a sample can be a
+        moment stale but never torn. A full queue in front of a stage means that stage is the bottleneck; an empty
+        one, that it is starved."""
+        timers = self.waits
+        pipe = {'leaf_requests': self.leaf_requests,
+                'waits': {kind: [counts.count, round(counts.seconds, 4)] for kind, counts in timers.kinds.items()},
+                'page_send_s': round(timers.page_send_seconds, 4), 'other_send_s': round(timers.other_send_seconds, 4),
+                'read_ahead_wait_s': round(self.hash_ahead_counts['read_ahead_wait_seconds'], 4),
+                'zstd_tasks': len(self.compressing), 'zstd_queued_bytes': self.queued_bytes}
+        planner, ahead = self.planner, self.ahead_now
+        if planner is not None:
+            pipe.update(plan_jobs=len(planner.jobs), plan_requests=len(planner.requests),
+                        plan_ahead_bytes=planner.ahead, plan_room_wait_s=round(planner.room_wait_seconds, 4),
+                        plan_wait_s=round(planner.plan_wait_seconds, 4))
+        if ahead is not None:
+            pipe.update(read_inflight_bytes=ahead.inflight, read_pending=len(ahead.pending),
+                        read_ahead_wait_s=round(pipe['read_ahead_wait_s'] + ahead.wait_seconds, 4))
+        if timers.queue.available:
+            try:
+                pipe['sock_unacked'], pipe['sock_unsent'] = timers.queue.read()
+            except OSError:
+                pass
+        return pipe
 
     def _events_finish(self, ok):
         if self.events is None:
@@ -1135,7 +1459,7 @@ class _Sender:
         self._events_stop.set()
         self._events_thread.join()
         self.events.emit('done', ok=ok, elapsed=round(time.perf_counter() - self.events.started, 4),
-                         **self._progress())
+                         phases=self.phases, **self._progress())
         self.events.close()
         self.events = None
 
@@ -1188,8 +1512,6 @@ class _Sender:
             # of which: fsync of O's files. With --fsync worker it runs on a background thread alongside
             # rebuild instead (and may exceed it); rebuild then holds the receiver's fsync_wait_seconds.
             'fsync': receiver.get('fsync_seconds'),
-            'verify': receiver.get('verify_seconds'),  # re-hashing O (overlaps writing it when pipelined)
-            'verify_wait': receiver.get('verify_wait_seconds'),  # of which the receiver's main loop waited
             'pool_start': self.pool_start_seconds,
             # until the first, and until every one, of the workers had started (null until then)
             'pool_first_ready': None if self.pool is None else self.pool.first_ready_seconds,
@@ -1234,12 +1556,16 @@ class _Sender:
             # A running source (pgdelta.live): its backup's LSNs and times, the WAL sent, how its files changed
             # while they were read, and how backup mode ended; null for the other kinds.
             'live': self._live_summary(),
+            # pg_basebackup's check of the pages sent (live sources only; null otherwise).
+            'page_checksums': self.checksums,
+            # Whether pgdelta.native was built and loaded here (one call per run for the page digests).
+            'native_core': native.load() is not None,
+            # What the native send loop did (live data files; null when it was not used): calls, frames, bytes, and
+            # its time: in the calls, reading and checking (summed over its reader threads), writing the stream.
+            'native_send': self.native_counts,
             'in_place': self.in_place,
             'files': dict(self.files),
             'directories': self.directory_count,
-            'files_digest': (self.files_digest.hexdigest()
-                             if self.file_count is not None and self.files_digest.count == self.file_count
-                             else None),
             'pages': dict(self.pages),
             'nodes': dict(self.nodes),
             'high_churn_files': self.high_churn_files,

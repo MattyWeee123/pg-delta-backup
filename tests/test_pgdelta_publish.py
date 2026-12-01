@@ -68,27 +68,19 @@ class ReceiptTests(PublishTestCase):
         self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
         self.assert_published()
         receipt = self.read_receipt()
-        self.assertEqual(receipt['schema_version'], 1)
+        self.assertEqual(receipt['schema_version'], 2)
         self.assertEqual(receipt['status'], 'published')
         self.assertEqual((receipt['files'], receipt['directories']), (3, 3))
         self.assertEqual(receipt['bytes'], 10 * PAGE)
         self.assertEqual(Path(receipt['output']), self.output.absolute())
-        self.assertIsNotNone(receipt['verified_at'])
+        self.assertIsNotNone(receipt['completed_at'])
         self.assertIsNotNone(receipt['published_at'])
-        self.assertRegex(receipt['files_digest'], r'^[0-9a-f]{64}$')
-        # The sender computes the same combined digest, so its statistics can be matched to the receipt.
-        self.assertEqual(outcome.sender['files_digest'], receipt['files_digest'])
-        self.assertEqual(outcome.receiver['files_digest'], receipt['files_digest'])
+        self.assertNotIn('files_digest', receipt)
+        self.assertEqual(outcome.sender['files']['total'], receipt['files'])
         self.assertEqual(outcome.receiver['receipt'], str(self.receipt))
         self.assertTrue(outcome.receiver['acknowledged'])
 
-    def test_files_digest_depends_on_contents(self):
-        first = transfer(self.source, self.basis, self.output)
-        (self.source / 'empty').write_bytes(b'x')
-        second = transfer(self.source, self.basis, self.root / 'O2')
-        self.assertNotEqual(first.sender['files_digest'], second.sender['files_digest'])
-
-    def test_receipt_is_written_as_verified_before_the_rename(self):
+    def test_receipt_is_written_as_complete_before_the_rename(self):
         real_rename, seen = os.rename, {}
 
         def spy(source, target, *args, **kwargs):
@@ -100,7 +92,7 @@ class ReceiptTests(PublishTestCase):
         with mock.patch('pgdelta.receiver.os.rename', side_effect=spy):
             outcome = transfer(self.source, self.basis, self.output)
         self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
-        self.assertEqual(seen['receipt']['status'], 'verified')
+        self.assertEqual(seen['receipt']['status'], 'complete')
         self.assertIsNone(seen['receipt']['published_at'])
         self.assertFalse(seen['output_existed'])
         self.assertEqual(self.read_receipt()['status'], 'published')
@@ -159,7 +151,7 @@ class AfterTheRenameTests(PublishTestCase):
         # The sender cannot know: it fails, and says where to look.
         self.assertIsInstance(outcome.sender_error, ChannelClosed)
         self.assertIn('receipt', str(outcome.sender_error))
-        self.assertEqual(outcome.sender_error.pgdelta_stats['files_digest'], self.read_receipt()['files_digest'])
+        self.assertEqual(outcome.sender_error.pgdelta_stats['files']['total'], self.read_receipt()['files'])
 
     def test_interrupt_right_after_the_rename_waits_until_the_publication_is_durable(self):
         import pgdelta.receiver as receiver_module
@@ -197,8 +189,8 @@ class AfterTheRenameTests(PublishTestCase):
         self.assertIn('durable', str(outcome.receiver_error))
         self.assertIsInstance(outcome.sender_error, PeerError)
         self.assertEqual(outcome.sender_error.exit_code, 3)
-        self.assert_published()  # a verified O is never deleted
-        self.assertEqual(self.read_receipt()['status'], 'verified')
+        self.assert_published()  # a complete O is never deleted
+        self.assertEqual(self.read_receipt()['status'], 'complete')
 
 
 @unittest.skipIf(os.name == 'nt', 'needs POSIX signals')
@@ -236,7 +228,7 @@ class SignalAfterTheRenameTests(PublishTestCase):
         self.assertIn('receipt', sent.stderr)
         stats = json.loads(stats_path.read_text())
         self.assertEqual(stats['status'], 'failed')
-        self.assertEqual(stats['files_digest'], receipt['files_digest'])
+        self.assertEqual(stats['files']['total'], receipt['files'])
 
 
 if __name__ == '__main__':

@@ -11,7 +11,8 @@ import tempfile
 import time
 import traceback
 
-from pgdelta import datadir, flush, inplace, live, placement, prefetch, receiver, sender, transport
+from pgdelta import (datadir, flush, inplace, live, placement, prefetch, receiver, sender, threadnames, transport,
+                     walstream)
 from pgdelta.errors import EXIT_TRANSFER_FAILURE, InvalidInput, PgDeltaError, TransferError
 from pgdelta.hashing import ALGORITHMS, DEFAULT_ALGORITHM, NODE_BLOCKS
 from pgdelta.identity import read_identity
@@ -208,8 +209,9 @@ def _hash_option(parser):
     parser.add_argument('--hash', choices=('auto', *ALGORITHMS), default='auto',
                         help='the keyed digest for pages, nodes and files. auto offers blake3 where the blake3 '
                              'package is installed here, and the receiver picks it if it has the package too, '
-                             'else blake2b; blake2b or blake3 asks for that one. blake3 hashed a page 4.8 times '
-                             'as fast per core as blake2b on x86 VMs (EXP-29, EXP-30) (default: %(default)s)')
+                             'else blake2b; blake2b, blake3 or sha256 (HMAC-SHA256, fast on CPUs with SHA '
+                             'instructions) asks for that one. blake3 hashed a page 4.8 times as fast per core as '
+                             'blake2b on x86 VMs (EXP-29, EXP-30) (default: %(default)s)')
 
 
 def resolve_jobs(args):
@@ -226,20 +228,6 @@ def _rebuild_options(parser):
                         help='how O is built from B: copy-patch copies B in large pieces and writes the '
                              'received pages over it; gap-fill copies each run of unreceived pages on its '
                              'own (EXP-05) (default: %(default)s)')
-    parser.add_argument('--verify', choices=receiver.VERIFY_MODES, default=receiver.DEFAULT_VERIFY,
-                        help='when O is re-hashed against the source digests: pipelined verifies each '
-                             'finished file on the worker processes while the next one is written, '
-                             'sequential right after writing it. Either way every file is verified '
-                             'before O is published; with --jobs 1 it is always sequential '
-                             '(default: %(default)s)')
-    parser.add_argument('--verify-scope', choices=('auto', *receiver.VERIFY_SCOPES), default='auto',
-                        help='what is re-read to verify each file: all of it, or (in place) only the pages this run '
-                             'wrote, every other part checked by the digests of B computed before anything was '
-                             'written. auto is written with --in-place and all otherwise: written removes the second '
-                             'pass over B, and was shown correct in 3,000 randomized trials (EXP-32, EXP-33, EXP-35). '
-                             'as-written (in place; EXP-91) reads each run back right after writing it, while it is '
-                             'still in memory, and composes every node from those pages and B\'s digests '
-                             '(default: %(default)s)')
     # T3 arm (b): where the output files are fsynced.
     parser.add_argument('--fsync', choices=flush.FSYNC_CHOICES, default=flush.DEFAULT_FSYNC,
                         help='where each finished output file is fsynced: main, in the main loop before the '
@@ -258,7 +246,7 @@ def _target_options(parser):
     target.add_argument('--in-place', action='store_true',
                         help='refresh B itself instead of building O. B is blocked from starting first '
                              '(a marker file, and global/pg_control renamed), patched with the changed '
-                             'pages, verified, and unblocked only when every file matches: a failed run '
+                             'pages, and unblocked only when every file is written: a failed run '
                              'leaves B unstartable until a rerun completes or B is replaced by a full copy. '
                              'B must be a PostgreSQL copy that the identity gate reuses (same cluster, or '
                              '--reuse-any-basis), with no hard-linked files. --rebuild has no effect')
@@ -394,8 +382,8 @@ def _reuse_any_basis_option(parser):
                         action='store_true',
                         help='compare with B and reuse its equal pages whatever the identities say '
                              '(another cluster or major version, or no --pg-controldata). This is safe: '
-                             'every output file, reused pages included, is verified against the source '
-                             'digest, so a poor basis only costs digest traffic. By default reuse '
+                             'a page of B is reused only when its keyed digest equals the source page\'s, '
+                             'so a poor basis only costs digest traffic. By default reuse '
                              'needs matching identities. --assume-same-cluster is the older name')
 
 
@@ -411,7 +399,7 @@ def build_parser():
         prog='python -m pgdelta',
         description='Refresh an older copy B of a PostgreSQL backup to match a new backup S, '
                     'sending only pages whose keyed hash differs. Output O is published only '
-                    'after every file is verified.')
+                    'after every file is written.')
     commands = parser.add_subparsers(dest='command', required=True)
 
     receive = commands.add_parser('receive', help='destination side: rebuild O from B and received pages')
@@ -424,10 +412,20 @@ def build_parser():
                          help='read the basis identity with this binary (see --basis-pg-controldata)')
     _basis_controldata_option(receive)
     _reuse_any_basis_option(receive)
-    _jobs_option(receive, 'B and verify O')
+    _jobs_option(receive, 'B')
     _rebuild_options(receive)
     _prefetch_options(receive)
     _tls_options(receive, 'the sender')
+    receive.add_argument('--wal-conn', metavar='CONNINFO',
+                         help="stream a live source's WAL with PostgreSQL's pg_receivewal over this replication "
+                              'connection to the source server (as pg_basebackup -d), from before the sender '
+                              'connects, instead of the sender sending it after the data files; needs --listen')
+    receive.add_argument('--pg-receivewal', metavar='PATH',
+                         help='the pg_receivewal binary for --wal-conn (default: beside --basis-pg-controldata, '
+                              'else from PATH)')
+    receive.add_argument('--events', metavar='FILE',
+                         help="write the receiver's progress as JSON lines here, about every 0.1 s, for profiling "
+                              "('-': stdout, not with --stdio)")
     # Set by `local`: S is on this host too, so O must also stay outside it.
     receive.add_argument('--local-source', type=Path, help=argparse.SUPPRESS)
     receive.set_defaults(func=cmd_receive)
@@ -487,13 +485,13 @@ def cmd_receive(args):
             log(f'error: {inplace.incomplete_note(args.basis)}')
         raise
     if args.in_place:
-        log(f'committed {args.basis} in place ({stats["mode"]} mode): {stats["files_verified"]} files verified, '
+        log(f'committed {args.basis} in place ({stats["mode"]} mode): {stats["files_written"]} files written, '
             f'{stats["pages_received"]} pages received, {stats["pages_copied"]} pages already in place')
     else:
-        log(f'published {args.output} ({stats["mode"]} mode): {stats["files_verified"]} files verified, '
+        log(f'published {args.output} ({stats["mode"]} mode): {stats["files_written"]} files written, '
             f'{stats["pages_received"]} pages received, {stats["pages_copied"]} pages reused from the basis')
     if not stats['acknowledged']:
-        # Exit 0 anyway: O is complete, verified, published and durably recorded in its receipt.
+        # Exit 0 anyway: O is complete, published and durably recorded in its receipt.
         log(f'warning: {stats["output"]} {"committed" if args.in_place else "published"} but acknowledgement '
             f'failed ({stats["acknowledgement_error"]}): the sender was not told and will report a failure; '
             f'the receipt {stats["receipt"]} records the {"commit" if args.in_place else "publication"}')
@@ -503,7 +501,12 @@ def cmd_receive(args):
 def _receive(args):
     launched = getattr(args, 'launched', None)
     tls = _tls(args, server=True)
+    events = getattr(args, 'events', None)
     if args.stdio:
+        if events == '-':
+            raise InvalidInput('--events - would write to stdout, which --stdio uses for the protocol')
+        if args.wal_conn:
+            raise InvalidInput('--wal-conn needs --listen: the stream must begin before the sender connects')
         channel = transport.stdio_channel()
         prefetched = prefetch.not_run(args.prefetch_basis, 'stdio: the sender is connected from the start')
         try:
@@ -511,7 +514,8 @@ def _receive(args):
                                          pg_controldata=_basis_controldata(args),
                                          reuse_any_basis=args.reuse_any_basis,
                                          local_source=args.local_source, prefetch=prefetched,
-                                         in_place=args.in_place, launched=launched, **_receiver_engine(args))
+                                         in_place=args.in_place, launched=launched, events=events,
+                                         **_receiver_engine(args))
         finally:
             channel.close()
     else:
@@ -522,7 +526,24 @@ def _receive(args):
         if tls is None and not transport.is_loopback(host):
             log('warning: the TCP transport is neither authenticated nor encrypted; '
                 'use --tls-cert, --tls-key and --tls-ca, or a trusted network')
-        listener = transport.listen(host, port)
+        wal_stream = None
+        if args.wal_conn:
+            # Streaming before listening: the sender can only call pg_backup_start after the stream began.
+            wal_stream = walstream.WalStream(
+                args.wal_conn, walstream.stream_directory(args.basis if args.in_place else args.output),
+                args.pg_receivewal or walstream.default_binary(_basis_controldata(args)))
+            try:
+                wal_stream.start()
+            except BaseException:
+                wal_stream.close()
+                raise
+            log(f'streaming the source\'s WAL from segment {wal_stream.first} ({wal_stream.binary})')
+        try:
+            listener = transport.listen(host, port)
+        except BaseException:
+            if wal_stream is not None:
+                wal_stream.close()
+            raise
         listening = time.perf_counter()
 
         def wait():
@@ -539,24 +560,20 @@ def _receive(args):
         log(prefetch.describe(prefetched))
         try:
             stats = receiver.run_receiver(channel, setup=setup, prefetch=prefetched, launched=launched,
-                                          listening=listening, **_receiver_engine(args))
+                                          listening=listening, events=events, wal_stream=wal_stream,
+                                          **_receiver_engine(args))
             if channel.tls is not None:
                 stats['tls'] = channel.tls
             return stats
         finally:
             channel.close()
+            if wal_stream is not None:
+                wal_stream.close()
 
 
 def _receiver_engine(args):
     return {'jobs': args.jobs, 'hash_backend': args.hash_backend, 'rebuild': args.rebuild,
-            'verify': args.verify, 'fsync': args.fsync, 'verify_scope': _verify_scope(args)}
-
-
-def _verify_scope(args):
-    """--verify-scope auto: written in place (EXP-35's registered consequence), all for a new copy O."""
-    if args.verify_scope != 'auto':
-        return args.verify_scope
-    return 'written' if getattr(args, 'in_place', False) else 'all'
+            'fsync': args.fsync}
 
 
 def _basis_controldata(args):
@@ -699,6 +716,7 @@ def main(argv=None, launched=None):
     launched = time.perf_counter() if launched is None else launched
     args = resolve_jobs(build_parser().parse_args(argv))
     args.launched = launched
+    threadnames.install()  # per-thread profiling can tell pgdelta's threads apart (Linux)
     signal.signal(signal.SIGTERM, _terminate)
     try:
         return args.func(args)

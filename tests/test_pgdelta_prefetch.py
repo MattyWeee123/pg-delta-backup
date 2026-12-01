@@ -307,8 +307,6 @@ class ListenerPrefetchTests(unittest.TestCase):
         final = down['by_message_type'].pop('COMPLETE')
         down['total'] -= final['bytes']
         down['control'] -= final['bytes']
-        # files_digest covers the keyed file digests, and the key is new in every run.
-        stats.pop('files_digest')
         kept = {key: value for key, value in receiver.items()
                 if not key.endswith('_seconds')
                 and key not in ('prefetch', 'output', 'receipt', 'files_digest', 'protocol_timers')}

@@ -56,14 +56,14 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(stats['receiver']['bytes_read'], stats['bytes_source_to_dest'])
         timings = stats['timings_seconds']
         self.assertEqual(set(timings), {'hash_source', 'hash_basis', 'protocol', 'rebuild', 'copy_basis', 'fsync',
-                                        'verify', 'verify_wait', 'pool_start', 'pool_first_ready', 'pool_ready',
+                                        'pool_start', 'pool_first_ready', 'pool_ready',
                                         'receiver_pool_first_ready', 'receiver_pool_ready', 'total'})
         # A pool's workers may not all have started before a very short run ends.
         optional = {'pool_first_ready', 'pool_ready', 'receiver_pool_first_ready', 'receiver_pool_ready'}
         self.assertTrue(all(value is not None and value >= 0 for key, value in timings.items()
                             if key not in optional or value is not None))
         self.assertEqual(set(stats['switches']), {'sender', 'receiver'})
-        self.assertEqual(set(stats['switches']['receiver']), {'jobs', 'hash_backend', 'rebuild', 'verify'})
+        self.assertEqual(set(stats['switches']['receiver']), {'jobs', 'hash_backend', 'rebuild'})
         self.assertEqual(set(stats['files']), {'total', 'unchanged', 'changed', 'new', 'size_mismatch'})
         return stats
 
@@ -123,12 +123,12 @@ class CliTests(CliTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.check_stats(stats_path, 'full')['reuse_policy'], 'same-cluster')
 
-    def test_help_explains_that_reuse_is_verified(self):
+    def test_help_explains_why_reuse_is_safe(self):
         for command in ('local', 'receive'):
             text = ' '.join(run(command, '--help').stdout.split())
             self.assertIn('--reuse-any-basis', text)
             self.assertIn('--assume-same-cluster', text)
-            self.assertIn('verified', text)
+            self.assertIn('keyed digest equals', text)
 
     def test_local_mode_without_identity_sends_everything(self):
         stats_path = self.root / 'stats.json'
@@ -167,14 +167,14 @@ class CliTests(CliTestCase):
         cases = {
             'defaults': ((), {'jobs': jobs, 'hash_backend': 'process' if parallel else 'serial'},
                          {'jobs': jobs, 'hash_backend': 'process' if parallel else 'serial',
-                          'rebuild': 'copy-patch', 'verify': 'pipelined' if parallel else 'sequential'}),
-            'one': (('--jobs', 1, '--verify', 'pipelined'), {'jobs': 1, 'hash_backend': 'serial'},
-                    {'jobs': 1, 'hash_backend': 'serial', 'rebuild': 'copy-patch', 'verify': 'sequential'}),
+                          'rebuild': 'copy-patch'}),
+            'one': (('--jobs', 1), {'jobs': 1, 'hash_backend': 'serial'},
+                    {'jobs': 1, 'hash_backend': 'serial', 'rebuild': 'copy-patch'}),
             'processes': (('--jobs', 3), {'jobs': 3, 'hash_backend': 'process'},
-                          {'jobs': 3, 'hash_backend': 'process', 'rebuild': 'copy-patch', 'verify': 'pipelined'}),
-            'exp05': (('--jobs', 2, '--hash-backend', 'thread', '--rebuild', 'gap-fill', '--verify', 'sequential'),
+                          {'jobs': 3, 'hash_backend': 'process', 'rebuild': 'copy-patch'}),
+            'exp05': (('--jobs', 2, '--hash-backend', 'thread', '--rebuild', 'gap-fill'),
                       {'jobs': 2, 'hash_backend': 'thread'},
-                      {'jobs': 2, 'hash_backend': 'thread', 'rebuild': 'gap-fill', 'verify': 'sequential'}),
+                      {'jobs': 2, 'hash_backend': 'thread', 'rebuild': 'gap-fill'}),
         }
         self.assertEqual(DEFAULT_JOBS, 1)  # the library default; the command line's is default_jobs()
         results = {}
@@ -199,7 +199,7 @@ class CliTests(CliTestCase):
             self.assertEqual(result, results['defaults'], name)
 
     def test_engine_switches_must_be_known_values(self):
-        for flag, value in (('--rebuild', 'copy'), ('--verify', 'never'), ('--hash-backend', 'fork')):
+        for flag, value in (('--rebuild', 'copy'), ('--hash-backend', 'fork')):
             with self.subTest(flag=flag):
                 result = run('local', '--source', self.source, '--basis', self.basis, '--output', self.output,
                              flag, value)

@@ -15,7 +15,8 @@ import time
 from pgdelta.errors import ProtocolError, TransferError
 from pgdelta.hashing import DIGEST_SIZE
 
-PROTOCOL_VERSION = 1
+# 2 (December 1, 2026): FILE_DONE carries no file digest; the receiver no longer verifies what it wrote.
+PROTOCOL_VERSION = 2
 HEADER = struct.Struct('>IB')
 MAX_FRAME = 64 << 20
 
@@ -55,7 +56,7 @@ CATEGORIES = ('control', 'node_digests', 'leaf_digests', 'page_data')
 _INDEX = struct.Struct('>I')
 _INDEX_U64 = struct.Struct('>IQ')
 _NODE_HEAD = struct.Struct('>II')
-_FILE_DONE = struct.Struct(f'>IQ{DIGEST_SIZE}s')
+_FILE_DONE = struct.Struct('>IQ')
 PAGE_HEAD_SIZE = _INDEX_U64.size
 
 
@@ -72,8 +73,8 @@ class Counter:
         self.frames = dict.fromkeys(MESSAGES, 0)
         self.bytes = dict.fromkeys(MESSAGES, 0)
 
-    def add(self, code, size):
-        self.frames[code] += 1
+    def add(self, code, size, frames=1):
+        self.frames[code] += frames
         self.bytes[code] += size
 
     @property
@@ -143,6 +144,40 @@ class Channel:
             finally:
                 self.sending_since = None
             self.sent.add(code, HEADER.size + size)
+
+    def raw_fd(self):
+        """The file descriptor the frames go out on, for pgdelta.native's send loop: a socket or a pipe, written
+        directly; None when the bytes must pass through Python (TLS) or send() is overridden (a test's channel)."""
+        if type(self).send is not Channel.send:
+            return None
+        try:
+            return self._writer.fileno()
+        except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both OSError and ValueError
+            return None
+
+    def send_raw(self, write, code, describe):
+        """Run write(fd) to put frames of type `code` on the stream itself, under the send lock, after every frame
+        sent so far is flushed. `write` returns (frames, bytes, error or None); the frames written are counted, and
+        an error breaks the stream (a frame may be cut off) and is raised as ChannelClosed."""
+        with self._lock:
+            if self.aborted:
+                raise ChannelClosed(f'cannot send {describe}: the connection was aborted')
+            if self._broken:
+                raise ChannelClosed(f'cannot send {describe}: an earlier frame was cut off')
+            self.sending_since = time.monotonic()
+            try:
+                self._writer.flush()
+                frames, size, error = write(self._writer.fileno())
+            except (OSError, ValueError) as exc:
+                self._broken = True
+                raise ChannelClosed(f'cannot send {describe}: {exc}') from exc
+            finally:
+                self.sending_since = None
+            if frames:
+                self.sent.add(code, size, frames)
+            if error is not None:
+                self._broken = True
+                raise ChannelClosed(f'cannot send {describe}: {error}')
 
     def abort(self):
         """End the stream now, from any thread: what is blocked on the peer fails, and nothing more is sent."""
@@ -305,8 +340,8 @@ def decode_page_data(payload):
     return index, first_page, memoryview(payload)[PAGE_HEAD_SIZE:]
 
 
-def encode_file_done(index, size, digest):
-    return _FILE_DONE.pack(index, size, digest)
+def encode_file_done(index, size):
+    return _FILE_DONE.pack(index, size)
 
 
 def decode_file_done(payload):

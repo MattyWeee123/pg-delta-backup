@@ -63,8 +63,8 @@ def list_runs(roots) -> list[dict]:
 
 
 def load(run_dir: Path) -> dict:
-    """meta.json, every lane's events so far (a lane still being written may end mid-line), and the
-    run's steps (bench/steps.py) if it has them."""
+    """meta.json, every lane's events so far (a lane still being written may end mid-line), the run's steps
+    (bench/steps.py) and its live status (bench/live.py) if it has them."""
     meta = json.loads((run_dir / 'meta.json').read_text())
     lanes = {}
     for lane in meta.get('lanes', []):
@@ -83,4 +83,10 @@ def load(run_dir: Path) -> dict:
             steps = json.loads((run_dir / 'steps.json').read_text())
         except ValueError:
             pass  # being replaced; the next poll gets it
-    return {'meta': meta, 'lanes': lanes, 'steps': steps}
+    live = None
+    if (run_dir / 'live.json').is_file():  # a HammerDB lane's phase, meter and new orders (bench/live.py)
+        try:
+            live = json.loads((run_dir / 'live.json').read_text())
+        except ValueError:
+            pass
+    return {'meta': meta, 'lanes': lanes, 'steps': steps, 'live': live}

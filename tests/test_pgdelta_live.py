@@ -350,17 +350,6 @@ class ReaderTests(unittest.TestCase):
             tree = self.reader(pool).hash(FileEntry('f', len(data), 0o600))
         self.assertEqual(tree.digest, self.digest_of(data[:5 * PAGE] + bytes(35 * PAGE)))
 
-    def test_the_composite_digest_is_that_of_the_pages_as_sent(self):
-        old = os.urandom(13 * PAGE + 5)
-        write_tree(self.root, {'f': old})
-        tree = self.reader().hash(FileEntry('f', len(old), 0o600))
-        new = bytearray(old)
-        new[2 * PAGE:3 * PAGE] = os.urandom(PAGE)  # changed after hashing, and sent
-        new[12 * PAGE:] = os.urandom(PAGE + 5)  # and the last two, the short last page too
-        sent = {page: self.hasher.leaf(bytes(new[page * PAGE:(page + 1) * PAGE])) for page in (2, 12, 13)}
-        self.assertEqual(live.composite_digest(tree, self.hasher, sent), self.digest_of(bytes(new)))
-        self.assertEqual(live.composite_digest(tree, self.hasher, {}), tree.digest)
-
     def test_wal_is_read_strictly(self):
         write_tree(self.root, {'pg_wal/seg': wal_segment(16)})
         entry = FileEntry('pg_wal/seg', SEGMENT, 0o600)
@@ -402,7 +391,7 @@ class AppendTests(unittest.TestCase):
         thread = run_receiver_thread(receive_channel, outcome, self.basis, None if in_place else self.output,
                                      reuse_any_basis=True, in_place=in_place)
         files = [['PG_VERSION', 3, 0o600]] + ([[CONTROL_FILE, PAGE, 0o600]] if in_place else [])
-        hello = {'protocol_version': 1, 'block': PAGE, 'node_blocks': 4, 'key': base64.b64encode(KEY).decode(),
+        hello = {'protocol_version': protocol.PROTOCOL_VERSION, 'block': PAGE, 'node_blocks': 4, 'key': base64.b64encode(KEY).decode(),
                  'source_identity': None, 'root_mode': 0o700,
                  'directories': [['global', 0o700], ['pg_wal', 0o700]], 'files': files}
         if appends is not None:
@@ -410,8 +399,7 @@ class AppendTests(unittest.TestCase):
 
         def send_file(index, data):
             send_channel.send(protocol.PAGE_DATA, protocol.page_data_head(index, 0), data)
-            digest = hash_stream(io.BytesIO(data), self.hasher, PAGE, 4).digest
-            send_channel.send(protocol.FILE_DONE, protocol.encode_file_done(index, len(data), digest))
+            send_channel.send(protocol.FILE_DONE, protocol.encode_file_done(index, len(data)))
 
         try:
             send_channel.send_json(protocol.HELLO, hello)
@@ -478,7 +466,7 @@ class AppendTests(unittest.TestCase):
             (clash, True, False, ProtocolError, 'already listed'),
             (orphan, True, False, InvalidInput, 'no listed parent'),
             (reserved, True, True, InvalidInput, 'reserves'),
-            (extra_field, True, False, ProtocolError, 'just "files"'),
+            (extra_field, True, False, ProtocolError, "APPEND fields must be ['files']"),
             (clash, None, False, ProtocolError, 'unexpected APPEND'),  # not announced
         ]
         for script, appends, in_place, error, message in cases:
@@ -610,23 +598,47 @@ class StubServerTestCase(unittest.TestCase):
                  ('pg_drop_replication_slot', 'drop slot'))
         return [next(name for key, name in names if key in sql) for sql in self.statements()]
 
-    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, **extra_env):
+    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, sender_options=None,
+                 wal_stream=None, **extra_env):
         basis = basis or self.root / 'B'
         if not basis.exists():
             write_tree(basis, {'PG_VERSION': b'17\n', CONTROL_FILE: control_file(9)})
         options = {'checkpoint': checkpoint} if checkpoint else {}
+        options.update(sender_options or {})
+        receiver_options = {'in_place': True} if in_place else {}
+        if wal_stream is not None:
+            receiver_options['wal_stream'] = wal_stream
         with self.env(**extra_env):
             return transfer(self.datadir, basis, None if in_place else (output or self.root / 'O'),
                             source_kind='live', pg_controldata=self.stub, pg_conn='host=stub user=u password=pw',
-                            psql=self.psql, receiver_options={'in_place': in_place} if in_place else None,
-                            **options)
+                            psql=self.psql, receiver_options=receiver_options or None, **options)
+
+
+class FakeWalStream:
+    """pgdelta.walstream.WalStream's part the receiver uses, the stream being the stub server's own pg_wal."""
+
+    def __init__(self, pg_wal):
+        self.pg_wal, self.calls, self.closed = pg_wal, [], False
+
+    def finish(self, timeline, start_lsn, stop_lsn, segment_size, pg_wal):
+        self.calls.append((timeline, start_lsn, stop_lsn, segment_size))
+        names = [name for _, name in live.wal_segments(timeline, start_lsn, stop_lsn, segment_size)]
+        for name in names:
+            shutil.copyfile(self.pg_wal / name, pg_wal / name)
+        return names
+
+    def close(self):
+        self.closed = True
+
+    def summary(self, segment_size=None):
+        return {'segments': len(self.calls)}
 
 
 class StubSessionTests(StubServerTestCase):
     def assert_holds_the_live_copy(self, copy):
         files = sorted(path.relative_to(copy).as_posix() for path in copy.rglob('*') if path.is_file())
         expected = sorted([path for path, rule in TREE.items() if rule is None and not path.startswith('pg_wal/')]
-                          + ['base/5/77777', 'backup_label', 'pg_wal/00000002.history']
+                          + ['base/5/77777', 'backup_label', 'backup_manifest', 'pg_wal/00000002.history']
                           + [f'pg_wal/{name}' for name in SEGMENTS])
         self.assertEqual(files, expected)
         # Read after pg_backup_start returned: the bytes written when it was answered.
@@ -639,6 +651,11 @@ class StubSessionTests(StubServerTestCase):
         self.assertEqual((label['start_lsn'], label['checkpoint_lsn'], label['label']),
                          (live.parse_lsn(START), live.parse_lsn(CHECKPOINT), 'stub'))
         self.assertEqual((copy / CONTROL_FILE).read_bytes(), control_file())
+        manifest = json.loads((copy / 'backup_manifest').read_text())
+        self.assertEqual(manifest['WAL-Ranges'], [{'Timeline': 1, 'Start-LSN': START, 'End-LSN': STOP}])
+        self.assertEqual(sorted(f['Path'] for f in manifest['Files']),
+                         [path for path in files if not path.startswith('pg_wal/') and path != 'backup_manifest'])
+        self.assertTrue(all(f['Size'] == (copy / f['Path']).stat().st_size for f in manifest['Files']))
 
     def assert_live_stats(self, stats):
         self.assertEqual(stats['source_kind'], 'live')
@@ -648,9 +665,10 @@ class StubSessionTests(StubServerTestCase):
                                                      'history_files', 'appended_files', 'read_before_start')},
                          {'start_lsn': START, 'checkpoint_lsn': CHECKPOINT, 'stop_lsn': STOP, 'timeline': 1,
                           'wal_segments': 2, 'wal_bytes': 2 * SEGMENT, 'wal_first': SEGMENTS[0],
-                          'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 4,
+                          'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 5,
                           'read_before_start': False})
         self.assertEqual(info['pg_conn'], 'host=stub user=u password=***')
+        self.assertEqual(info['files_sent_whole'], 3)  # the two WAL segments and the history file
         self.assertEqual(info['cleanup'], 'finished: slot dropped, session closed')
         self.assertLessEqual(info['start_requested_utc'], info['started_utc'])
         self.assertLessEqual(info['started_utc'], info['stop_requested_utc'])
@@ -658,7 +676,7 @@ class StubSessionTests(StubServerTestCase):
         self.assertGreater(info['backup_mode_seconds'], 0)
         self.assertTrue(info['slot'].startswith(live.SLOT_PREFIX))
         self.assertEqual(stats['files']['total'], len(TREE) - sum(1 for rule in TREE.values() if rule)
-                         - 1 + 1 + 4)  # less the REDO segment, plus base/5/77777 and the four appended
+                         - 1 + 1 + 5)  # less the REDO segment, plus base/5/77777 and the five appended
         self.assertEqual(self.kinds(), ['settings', 'server', 'create slot', 'start', 'stop', 'drop slot'])
 
     def test_new_copy(self):
@@ -666,7 +684,45 @@ class StubSessionTests(StubServerTestCase):
         self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
         self.assert_holds_the_live_copy(self.root / 'O')
         self.assert_live_stats(outcome.sender)
-        self.assertEqual(outcome.receiver['appended_files'], 4)
+        self.assertEqual(outcome.receiver['appended_files'], 5)
+        settle(self)
+
+    def test_the_wal_streamed_by_the_receiver_is_not_sent(self):
+        # --wal-conn on receive (pgdelta.walstream): APPEND gives the WAL range instead of the segments, the copy
+        # gets them from the stream, and the slot that kept them is dropped only after the receiver's COMPLETE.
+        stream, sent, dropped = FakeWalStream(self.datadir / 'pg_wal'), [], []
+        real_finish = live.LiveSource.finish
+
+        def finish(source):
+            dropped.append(bool(stream.calls))  # the receiver had finished its stream already
+            return real_finish(source)
+
+        with mock.patch.object(live.LiveSource, 'finish', finish):
+            outcome = self.run_live(wal_stream=stream)
+        self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
+        self.assertIsNone(outcome.receiver_error, repr(outcome.receiver_error))
+        self.assert_holds_the_live_copy(self.root / 'O')
+        self.assertEqual(stream.calls, [(1, live.parse_lsn(START), live.parse_lsn(STOP), SEGMENT)])
+        self.assertTrue(stream.closed)
+        self.assertEqual(dropped, [True])
+        self.assertEqual(outcome.sender['live']['files_sent_whole'], 1)  # only the history file
+        self.assertEqual(outcome.sender['live']['appended_files'], 3)  # the history file, backup_label, the manifest
+        self.assertEqual(outcome.receiver['appended_files'], 3)
+        self.assertEqual(outcome.receiver['wal_stream'], {'segments': 1})
+        settle(self)
+
+    def test_new_copy_hashing_ahead_on_read_threads_with_sha256(self):
+        # --hash-ahead with --read-ahead: the pages sent are hashed on the read-ahead threads, not the sending one.
+        for algorithm in ('blake2b', 'sha256'):
+            with self.subTest(algorithm=algorithm):
+                output = self.root / f'O-{algorithm}'
+                outcome = self.run_live(output=output, sender_options={'hash_ahead': 1 << 30, 'read_ahead': 3,
+                                                                      'hash_algorithm': algorithm})
+                self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
+                self.assert_holds_the_live_copy(output)
+                self.assert_live_stats(outcome.sender)
+                self.assertEqual(outcome.sender['hash'], algorithm)
+                self.log.unlink()
         settle(self)
 
     def test_in_place_the_commit_comes_after_the_wal_and_backup_label(self):
@@ -773,22 +829,23 @@ class StubSessionTests(StubServerTestCase):
         self.assertEqual(self.statements(), [])
         settle(self)
 
-    def test_wal_that_changes_after_it_was_hashed_fails_the_run(self):
-        real = live.Reader._hash_strict
+    def test_wal_replaced_after_it_was_vetted_fails_the_run(self):
+        # WAL is hashed once, as it is sent (pgdelta.sender._Unhashed): a segment replaced by another file after it
+        # was vetted, as a recycled one would be, fails the run.
+        real = live.Reader.vet
         target = f'pg_wal/{SEGMENTS[0]}'
 
-        def hash_then_change(reader, entry):
-            tree = real(reader, entry)
-            if entry.path == target:  # rewritten in place (same file, same size), as a recycled segment would be
-                with open(reader.wal_root / entry.path, 'r+b') as stream:
-                    stream.seek(300000)
-                    stream.write(b'\xde\xad\xbe\xef' * 1024)
-            return tree
-
-        with mock.patch.object(live.Reader, '_hash_strict', hash_then_change):
+        def vet_then_replace(reader, entry):
+            real(reader, entry)
+            if entry.path == target:
+                path = reader.wal_root / entry.path
+                data = path.read_bytes()
+                os.unlink(path)
+                path.write_bytes(data)
+        with mock.patch.object(live.Reader, 'vet', vet_then_replace):
             outcome = self.run_live()
         self.assertIsInstance(outcome.sender_error, VerificationError)
-        self.assertIn(f'{target} changed after it was hashed', str(outcome.sender_error))
+        self.assertIn(f'{target} was replaced or changed size', str(outcome.sender_error))
         self.assertFalse(os.path.lexists(self.root / 'O'))
         self.assertEqual(self.kinds()[-1], 'drop slot')
         settle(self)
