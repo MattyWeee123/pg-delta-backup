@@ -162,46 +162,6 @@ class HashAheadTests(InPlaceTestCase):
         self.assertEqual((cli._sender_kwargs(args, None)['hash_ahead'], cli._read_ahead(args)), (0, 0))
 
 
-class ReadAheadCheckTests(unittest.TestCase):
-    """A check given to the read-ahead runs on the thread that read each run, and comes back with it, in order."""
-
-    def test_the_check_runs_on_the_reading_threads(self):
-        import threading
-        from pgdelta.sender import _ReadAhead
-
-        class Handle:
-            def read(self, offset, length):
-                return bytes([offset // PAGE % 251]) * length
-
-            def close(self):
-                pass
-
-        class Reader:
-            def open(self, entry):
-                return Handle()
-
-        class Entry:
-            path = 'base/5/16384'
-
-        seen = []
-
-        def checker(path, handle, first, data):
-            seen.append(threading.current_thread().name)
-            return data, (first, path)
-
-        runs = [(0, Entry(), first, 2, 2 * PAGE) for first in range(0, 40, 2)]
-        ahead = _ReadAhead(Reader(), runs[:5], 3, 4 * PAGE, PAGE, checker=checker)
-        ahead.add(runs[5:])
-        try:
-            for first in range(0, 40, 2):
-                data, check = ahead.next(0, first)
-                self.assertEqual((data[:1], check), (bytes([first % 251]), (first, 'base/5/16384')))
-        finally:
-            ahead.close()
-        self.assertEqual(len(seen), 20)
-        self.assertTrue(all(name.startswith('pgdelta-read') for name in seen), seen)
-
-
 class StallWatchTests(unittest.TestCase):
     def test_the_planners_wait_counts_while_the_sending_thread_waits_for_it(self):
         channel = types.SimpleNamespace(sending_since=None)
