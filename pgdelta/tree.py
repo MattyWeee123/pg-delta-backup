@@ -505,8 +505,9 @@ def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_le
     while True:
         filled = _read_full(stream, view)
         size += filled
-        for offset in range(0, filled, block):
-            pending += hasher.leaf(view[offset:min(offset + block, filled)])
+        digests = hasher.leaves(view[:filled], block)
+        for offset in range(0, len(digests), DIGEST_SIZE):
+            pending += digests[offset:offset + DIGEST_SIZE]
             if len(pending) == leaves_per_node:
                 nodes += hasher.node(pending)
                 if keep_leaves:
@@ -558,8 +559,7 @@ def _hash_node(fd, size, hasher, block, node_blocks, keep_leaves, node):
     parts = []
     while offset < end:
         length = min(piece, end - offset)
-        view = _read_span(fd, length, offset)
-        parts += [hasher.leaf(view[start:start + block]) for start in range(0, length, block)]
+        parts.append(hasher.leaves(_read_span(fd, length, offset), block))
         offset += length
     leaves = b''.join(parts)
     return hasher.node(leaves), leaves if keep_leaves else b''
@@ -612,5 +612,4 @@ def leaf_digests(fd, first_page, count, size, hasher, block=BLOCK):
     """Concatenated leaf digests of pages [first_page, first_page + count) that lie inside the file."""
     start = first_page * block
     length = max(0, min(count * block, size - start))
-    view = memoryview(pread_exact(fd, length, start))
-    return b''.join(hasher.leaf(view[offset:offset + block]) for offset in range(0, length, block))
+    return hasher.leaves(pread_exact(fd, length, start), block)

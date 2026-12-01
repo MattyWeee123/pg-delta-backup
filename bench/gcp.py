@@ -160,12 +160,13 @@ class VM:
 def _code_tarball(path: Path) -> None:
     with tarfile.open(path, 'w:gz') as tar:
         for item in CODE:
-            tar.add(REPO / item, arcname=item, filter=lambda t: None if '__pycache__' in t.name else t)
+            tar.add(REPO / item, arcname=item,  # not this machine's build of pgdelta/native.c: each VM builds its own
+                    filter=lambda t: None if '__pycache__' in t.name or '/_native.' in t.name else t)
 
 
 PROVISION = f"""set -e
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update > /dev/null
-sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 iperf3 > /dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y postgresql-17 postgresql-client-17 python3 iperf3 gcc > /dev/null
 sudo systemctl stop postgresql > /dev/null 2>&1 || true
 sudo systemctl disable postgresql > /dev/null 2>&1 || true
 # With local NVMe SSDs (bench/config.py local_ssds) the run works on them, striped at /data, and the data disk,
@@ -196,6 +197,8 @@ if [ -e /dev/disk/by-id/google-spare ]; then  # the HammerDB run's spare disk: t
   sudo mkdir -p /spare && sudo mount -o noatime /dev/disk/by-id/google-spare /spare && sudo chown "$USER" /spare
 fi
 mkdir -p ~/pgd && tar -xzf ~/code.tgz -C ~/pgd
+# pgdelta's native core (pgdelta/native.c): one call per run of pages for the digests and page checksums.
+(cd ~/pgd && python3 -m pgdelta.native > /dev/null)
 {PGBIN}/postgres --version
 """
 

@@ -28,7 +28,7 @@ import os
 import threading
 import time
 
-from pgdelta import __version__, datadir, live, matching, protocol, subpage, transport, waits
+from pgdelta import __version__, datadir, live, matching, native, protocol, subpage, transport, waits
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
@@ -305,6 +305,23 @@ class _Unhashed:
         return None
 
 
+# pg_basebackup's is_checksummed_file: every file under global/ or base/ but these has page checksums.
+NO_CHECKSUM_FILES = frozenset(('pg_control', 'pg_filenode.map', 'pg_internal.init', 'PG_VERSION'))
+RELSEG_BLOCKS = 131072  # 1 GiB of 8 KiB pages per relation segment file, when pg_controldata does not say
+CHECKSUM_FAILURES_SHOWN = 5  # as pg_basebackup's warnings
+
+
+def _checksum_segment(path):
+    """The segment number of a file with page checksums (its .N suffix, 0 without one), or None."""
+    if not path.startswith(('global/', 'base/')):
+        return None
+    name = path.rpartition('/')[2]
+    if name in NO_CHECKSUM_FILES:
+        return None
+    _, dot, suffix = name.partition('.')
+    return int(suffix) if dot and suffix.isdigit() else 0
+
+
 class _ReadAhead:
     """--read-ahead (with --hash-ahead): the runs a file sends, read on `threads` threads in sending order, up to
     READ_AHEAD_BYTES ahead of the sending thread, so that the source's reads overlap the sending and the receiver's
@@ -540,6 +557,8 @@ class _Sender:
         self.checkpoint = checkpoint
         self.live = self.reader = self.watch = None
         self.wal_streamed = False  # ACCEPT "wal_stream": the receiver streams the WAL (pgdelta.walstream)
+        # pg_basebackup's check of the pages it sends, for a live source with data checksums (_start_checksums).
+        self.checksums, self.checksum_library, self.blocks_per_segment = None, None, None
         self.appended = []
         # Whether the receiver refreshes B in place (from ACCEPT; null until it arrives).
         self.in_place = None
@@ -679,6 +698,8 @@ class _Sender:
             self._begin_live()
             self.live_start_seconds = round(time.perf_counter() - started, 4)
         self.block = self._resolve_block()
+        if self.live is not None:
+            self._start_checksums()
         protocol.check_parameters(self.block, self.node_blocks, InvalidInput)
         if self.high_churn is not None and not 0 <= self.high_churn <= 1:
             raise InvalidInput('high_churn_node_fraction must be between 0 and 1')
@@ -793,6 +814,11 @@ class _Sender:
             raise ProtocolError('receiver finished without confirming publication')
         receiver = final.get('receiver')
         self.receiver_stats = receiver if isinstance(receiver, dict) else None
+        if self.checksums is not None and self.checksums['failures']:
+            # As pg_basebackup: the copy is complete and kept, and the run fails.
+            shown = ', '.join(f'{path} block {block}' for path, block in self.checksums['first_failures'])
+            raise VerificationError(f'checksum verification failed for {self.checksums["failures"]} page(s) sent '
+                                    f'(first: {shown}); the copy was completed and kept')
         return self.stats('complete', 0, None)
 
     def _start_hashing(self, key):
@@ -1063,6 +1089,8 @@ class _Sender:
                 length = min(count * block, tree.size - offset)
                 try:
                     data = handle.read(offset, length) if ahead is None else ahead.next(job.index, first)
+                    if self.checksum_library is not None and not once:
+                        data = self._check_pages(job.path, handle, first, data)
                 except OSError as exc:
                     raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
                 self.inbox.check()
@@ -1076,6 +1104,52 @@ class _Sender:
             self.reader.check_same(job.entry)
             self.reader.counts['files_sent_whole'] += 1
         return sent
+
+    def _start_checksums(self):
+        """pg_basebackup's check of the pages it sends (src/backend/backup/basebackup.c), when the cluster has
+        data checksums: done in one native call per run (pgdelta.native), so only with the native core built."""
+        identity = self.identity or {}
+        self.checksums = {'checked': False, 'reason': None, 'pages_checked': 0, 'pages_skipped': 0,
+                          'failures': 0, 'first_failures': []}
+        if not identity.get('data_checksum_version'):
+            self.checksums['reason'] = 'the cluster has no data checksums'
+        elif self.block != native.BLCKSZ:
+            self.checksums['reason'] = f'block size {self.block}, not {native.BLCKSZ}'
+        elif native.load() is None:
+            self.checksums['reason'] = 'the native core is not built (python -m pgdelta.native)'
+        else:
+            self.checksum_library = native.load()
+            self.blocks_per_segment = identity.get('blocks_per_segment') or RELSEG_BLOCKS
+            self.checksums['checked'] = True
+
+    def _check_pages(self, path, handle, first, data):
+        """A run's pages checked as pg_basebackup checks them: not a new page, nor one whose LSN is at or past the
+        backup's start (WAL replay restores those); a page that fails is read again once and checked again. The
+        run is sent with whatever was read last; a page that fails twice is counted (the copy fails at the end)."""
+        segment = _checksum_segment(path)
+        block = self.block
+        whole = len(data) - len(data) % block
+        if segment is None or not whole:
+            return data
+        base, counts = segment * self.blocks_per_segment + first, self.checksums
+        pages = data if whole == len(data) else data[:whole]
+        failures, bad, skipped = native.checksum_pages(self.checksum_library, pages, base, self.live.start_lsn,
+                                                       max_bad=whole // block)
+        counts['pages_checked'] += whole // block - skipped
+        counts['pages_skipped'] += skipped
+        if not failures:
+            return data
+        data = bytearray(data)
+        for index in bad:
+            page = handle.read((first + index) * block, block)
+            again, _, _ = native.checksum_pages(self.checksum_library, page, base + index, self.live.start_lsn,
+                                                max_bad=1)
+            data[index * block:(index + 1) * block] = page
+            if again:
+                counts['failures'] += 1
+                if len(counts['first_failures']) < CHECKSUM_FAILURES_SHOWN:
+                    counts['first_failures'].append([path, base + index])
+        return bytes(data)
 
     def _send_run(self, index, first, data, old=None):
         """One run of pages: PAGE_DATA at once, or, with compression accepted, queued for the compressing pool.
@@ -1309,6 +1383,8 @@ class _Sender:
             # A running source (pgdelta.live): its backup's LSNs and times, the WAL sent, how its files changed
             # while they were read, and how backup mode ended; null for the other kinds.
             'live': self._live_summary(),
+            # pg_basebackup's check of the pages sent (live sources only; null otherwise).
+            'page_checksums': self.checksums,
             'in_place': self.in_place,
             'files': dict(self.files),
             'directories': self.directory_count,

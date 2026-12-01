@@ -14,3 +14,7 @@ target/
 results/hammerdb*/
 /results/
 demo-work/
+# pgdelta/native.c built by python -m pgdelta.native
+pgdelta/_native.so
+pgdelta/_native.dylib
+pgdelta/_native.*.tmp

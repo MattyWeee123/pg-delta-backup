@@ -78,9 +78,13 @@ class Hasher:
         self.key, self.algorithm = bytes(key), algorithm
         self._blake3 = algorithm == 'blake3'
         self._sha256 = algorithm == 'sha256'
+        self._native = None
         if self._sha256:
-            self._leaf, self._node, self._file = (
-                hmac.new(hmac.digest(self.key, context, 'sha256'), digestmod='sha256') for context in SHA256_CONTEXTS)
+            keys = [hmac.digest(self.key, context, 'sha256') for context in SHA256_CONTEXTS]
+            self._leaf, self._node, self._file = (hmac.new(key, digestmod='sha256') for key in keys)
+            self._leaf_key = keys[0]
+            from pgdelta import native
+            self._native = native.load()  # None: the Python loop in leaves()
         elif self._blake3:
             blake3 = blake3_module()
             self._leaf, self._node, self._file = (
@@ -101,6 +105,15 @@ class Hasher:
         state = self._leaf.copy()
         state.update(page)
         return self._digest(state)
+
+    def leaves(self, data, block):
+        """The leaf digests of each `block`-byte page of `data` (the last may be short), concatenated: one native
+        call for the run where pgdelta.native is built (sha256), else leaf() page by page."""
+        if self._native is not None and len(data):
+            from pgdelta import native
+            return native.hmac_sha256_leaves(self._native, self._leaf_key, data, block, DIGEST_SIZE)
+        view = memoryview(data)
+        return b''.join([self.leaf(view[start:start + block]) for start in range(0, len(view), block)])
 
     def node(self, leaf_digests):
         """Digest of the concatenated leaf digests of one node."""
