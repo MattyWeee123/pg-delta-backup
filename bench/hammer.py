@@ -619,7 +619,9 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
         raise RuntimeError(f'pgdelta failed: {text.strip()[-400:]} {receiver_err.strip()[-400:]}')
     found = dict(re.findall(r'^(T[01]) ([\d.]+)$', text, re.M))
     times = {'t0': float(found['T0']), 't1': float(found['T1'])}
-    stats = json.loads(src.ssh('cat /data/send.json'))
+    raw = src.ssh('cat /data/send.json')
+    path.with_name(f'send-{lane["id"]}.json').write_text(raw)  # the sender's whole statistics, kept with the run
+    stats = json.loads(raw)
     sent = (stats.get('bytes_source_to_dest') or {}).get('total', 0)
     pages = stats.get('pages') or {}
     return times, {'elapsed': round(times['t1'] - times['t0'], 3), 'bytes_sent': sent, 'pages_sent': pages.get('sent'),
