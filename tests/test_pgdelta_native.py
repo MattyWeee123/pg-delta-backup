@@ -11,7 +11,10 @@ import subprocess
 import tempfile
 import unittest
 
-from pgdelta import native, sender
+import socket
+import threading
+
+from pgdelta import native, protocol, sender
 from pgdelta.hashing import KEY_SIZE, Hasher
 
 PAGE = native.BLCKSZ
@@ -115,6 +118,125 @@ class ChecksumTests(unittest.TestCase):
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(sender._checksum_segment(path), expected)
+
+
+def expected_frames(data, index, runs):
+    """What the Python path writes for these runs of `data`: PAGE_DATA frames, zeros past its end."""
+    out = b''
+    for first, length in runs:
+        chunk = data[first * PAGE:first * PAGE + length]
+        chunk += bytes(length - len(chunk))
+        out += protocol.HEADER.pack(protocol.PAGE_HEAD_SIZE + length, protocol.PAGE_DATA)
+        out += protocol.page_data_head(index, first) + chunk
+    return out
+
+
+class SendLoopTests(unittest.TestCase):
+    """pgdelta.native.send_runs: the native send loop's frames are those of the Python path, byte for byte."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.library = _library()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def send(self, file_fd, runs, index=7, receive=True, out=None, **options):
+        left, right = socket.socketpair() if out is None else out
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        got, result = bytearray(), {}
+
+        def run():
+            result.update(native.send_runs(self.library, file_fd, left.fileno(), index, PAGE, runs, **options))
+            try:
+                left.shutdown(socket.SHUT_WR)
+            except OSError:  # the peer already closed (test_a_closed_stream_is_a_write_error)
+                pass
+        thread = threading.Thread(target=run)
+        if not receive:
+            right.close()
+        thread.start()
+        while receive:
+            chunk = right.recv(1 << 20)
+            if not chunk:
+                break
+            got += chunk
+        thread.join(30)
+        return bytes(got), result
+
+    def file(self, data):
+        path = self.root / 'rel'
+        path.write_bytes(data)
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def test_frames_equal_the_python_paths(self):
+        data = os.urandom(300 * PAGE + 100)  # a short last page
+        runs = [(0, 128 * PAGE), (130, 3 * PAGE), (200, 100 * PAGE + 100), (301, 2 * PAGE)]  # the last past the end
+        for threads, window in ((1, 2 * 128 * PAGE), (4, 8 * 128 * PAGE), (8, 64 << 20)):
+            with self.subTest(threads=threads, window=window):
+                got, result = self.send(self.file(data), runs, threads=threads, window=window)
+                self.assertEqual(result['err'], 0)
+                self.assertEqual(got, expected_frames(data, 7, runs))
+                self.assertEqual((result['frames'], result['bytes']), (len(runs), len(got)))
+
+    def test_a_vanished_file_sends_zeros(self):
+        got, result = self.send(None, [(0, 2 * PAGE), (5, PAGE)])
+        self.assertEqual(got, expected_frames(b'', 7, [(0, 2 * PAGE), (5, PAGE)]))
+
+    def test_page_checksums_with_pg_basebackups_rules(self):
+        lib = self.library
+        pages = [with_checksum(lib, page(fill=bytes([i + 1])), 1000 + i) for i in range(6)]
+        pages[2] = pages[2][:500] + bytes([pages[2][500] ^ 1]) + pages[2][501:]  # fails, and again when re-read
+        pages[4] = page(upper=0)  # new: skipped
+        pages[5] = page(lsn=0x9000)  # changed after the backup started: skipped
+        data = b''.join(pages)
+        got, result = self.send(self.file(data), [(0, 6 * PAGE)], check=True, checksum_base=1000, skip_lsn=0x9000)
+        self.assertEqual(got, expected_frames(data, 7, [(0, 6 * PAGE)]))  # sent as read, failing page and all
+        self.assertEqual((result['pages_checked'], result['pages_skipped'], result['failures'],
+                          result['failed_blocks']), (4, 2, 1, [1002]))
+
+    def test_a_closed_stream_is_a_write_error(self):
+        _, result = self.send(self.file(os.urandom(200 * PAGE)), [(0, 128 * PAGE), (128, 64 * PAGE)], receive=False)
+        self.assertEqual(result['err_stage'], 2)
+        self.assertIn(result['err'], (32, 54, 57))  # EPIPE, ECONNRESET, ENOTCONN
+
+    def test_an_unreadable_file_is_a_read_error(self):
+        fd = os.open(self.root, os.O_RDONLY)  # a directory: pread fails (EISDIR)
+        self.addCleanup(os.close, fd)
+        _, result = self.send(fd, [(0, PAGE)])
+        self.assertEqual((result['err_stage'], result['err_run'], result['frames']), (1, 0, 0))
+
+    def test_a_non_blocking_stream_with_a_small_buffer_gets_every_byte(self):
+        left, right = socket.socketpair()
+        left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        left.setblocking(False)
+        data = os.urandom(256 * PAGE)
+        runs = [(0, 128 * PAGE), (128, 128 * PAGE)]
+        got, result = self.send(self.file(data), runs, out=(left, right))
+        self.assertEqual((result['err'], got), (0, expected_frames(data, 7, runs)))
+
+    def test_the_channel_counts_the_frames_and_refuses_an_overridden_send(self):
+        left, right = socket.socketpair()
+        self.addCleanup(right.close)
+        channel = protocol.Channel(left.makefile('rb'), left.makefile('wb'), sock=left)
+        self.addCleanup(channel.close)
+        self.assertEqual(channel.raw_fd(), left.fileno())
+        channel.send_raw(lambda fd: (3, 300, None), protocol.PAGE_DATA, 'PAGE_DATA')
+        self.assertEqual((channel.sent.frames[protocol.PAGE_DATA], channel.sent.bytes[protocol.PAGE_DATA]), (3, 300))
+        with self.assertRaises(protocol.ChannelClosed):
+            channel.send_raw(lambda fd: (1, 100, 'Broken pipe'), protocol.PAGE_DATA, 'PAGE_DATA')
+        with self.assertRaises(protocol.ChannelClosed):  # broken from then on
+            channel.send(protocol.FILE_DONE, protocol.encode_file_done(0, 0))
+
+        class Watching(protocol.Channel):
+            def send(self, code, *parts):
+                super().send(code, *parts)
+        self.assertIsNone(Watching(left.makefile('rb'), left.makefile('wb')).raw_fd())
 
 
 if __name__ == '__main__':

@@ -308,6 +308,10 @@ class _Unhashed:
 # pg_basebackup's is_checksummed_file: every file under global/ or base/ but these has page checksums.
 NO_CHECKSUM_FILES = frozenset(('pg_control', 'pg_filenode.map', 'pg_internal.init', 'PG_VERSION'))
 RELSEG_BLOCKS = 131072  # 1 GiB of 8 KiB pages per relation segment file, when pg_controldata does not say
+# The native send loop (pgdelta.native.send_runs): bytes of runs per call. Between calls the sending thread sends
+# the planner's queued leaf requests, checks the inbox and looks ahead, so a batch of about 0.1 s keeps those prompt.
+NATIVE_BATCH_BYTES = 64 << 20
+NO_NATIVE_SEND_ENV = 'PGDELTA_NO_NATIVE_SEND'  # 1: the Python send path even with the native core built (A/B runs)
 CHECKSUM_FAILURES_SHOWN = 5  # as pg_basebackup's warnings
 
 
@@ -575,6 +579,8 @@ class _Sender:
         self.shared_ahead, self.prepared = None, None
         # pg_basebackup's check of the pages it sends, for a live source with data checksums (_start_checksums).
         self.checksums, self.checksum_library, self.blocks_per_segment = None, None, None
+        # The native send loop for a live source's data files (_native_out), and what it did.
+        self.native_send, self.native_counts = None, None
         self.appended = []
         # Whether the receiver refreshes B in place (from ACCEPT; null until it arrives).
         self.in_place = None
@@ -716,6 +722,10 @@ class _Sender:
         self.block = self._resolve_block()
         if self.live is not None:
             self._start_checksums()
+            if os.environ.get(NO_NATIVE_SEND_ENV) != '1' and native.load() is not None:
+                self.native_send = native.load()
+                self.native_counts = dict.fromkeys(('files', 'batches', 'frames', 'bytes'), 0)
+                self.native_counts.update(dict.fromkeys(('call_s', 'read_s', 'check_s', 'write_s'), 0.0))
         protocol.check_parameters(self.block, self.node_blocks, InvalidInput)
         if self.high_churn is not None and not 0 <= self.high_churn <= 1:
             raise InvalidInput('high_churn_node_fraction must be between 0 and 1')
@@ -1082,8 +1092,8 @@ class _Sender:
 
     def _read_ahead_for(self, job, pages):
         """The read-ahead for a planned file's pages: the shared one, fed its runs; else one of its own."""
-        if not pages or self.planner is None or not self.read_ahead:
-            return None
+        if not pages or self.planner is None or not self.read_ahead or self._native_out(job) is not None:
+            return None  # (the native send loop reads its runs on threads of its own)
         # Hashing ran ahead, so these pages may have left the page cache: read them on read_ahead threads.
         tree = job.tree
         runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
@@ -1171,6 +1181,12 @@ class _Sender:
             handle = self.reader.open(job.entry)
         except OSError as exc:
             raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
+        out_fd = self._native_out(job)
+        if out_fd is not None:
+            try:
+                return self._send_live_native(job, pages, handle)
+            finally:
+                handle.close()
         try:
             for first, count in matching.runs(pages, self.max_run):
                 offset = first * block
@@ -1193,6 +1209,74 @@ class _Sender:
             self.reader.check_same(job.entry)
             self.reader.counts['files_sent_whole'] += 1
         return sent
+
+    def _native_out(self, job):
+        """The stream's descriptor when this file's pages go through the native send loop, else None: a live data
+        file (not WAL, a history file or a file held in memory), sent plainly (no --compress, no --subpage), with the
+        native core built and frames written straight to the stream (no TLS)."""
+        if (self.native_send is None or self.codec is not None or self.subpage_used or isinstance(job.tree, _Unhashed)
+                or job.path in self.reader.strict or job.path in self.reader.pinned):
+            return None
+        return self.channel.raw_fd()
+
+    def _send_live_native(self, job, pages, handle):
+        """A live data file's pages through the native send loop (pgdelta.native.send_runs, December 1): each batch
+        of runs is read, checked (page checksums, pg_basebackup's rules) and written as PAGE_DATA frames in one call,
+        so the sending thread does not come back to Python between runs. The frames are those _send_run writes."""
+        tree, block, counts = job.tree, self.block, self.native_counts
+        runs = [(first, min(count * block, tree.size - first * block))
+                for first, count in matching.runs(pages, self.max_run)]
+        segment = _checksum_segment(job.path) if self.checksum_library is not None else None
+        base = (segment or 0) * (self.blocks_per_segment or RELSEG_BLOCKS)
+        sent, start = 0, 0
+        counts['files'] += 1
+        while start < len(runs):
+            stop, size = start, 0
+            while stop < len(runs) and (stop == start or size + runs[stop][1] <= NATIVE_BATCH_BYTES):
+                size += runs[stop][1]
+                stop += 1
+            batch, result = runs[start:stop], {}
+            self.inbox.check()
+            self._send_requests()
+
+            def write(fd):
+                result.update(native.send_runs(self.native_send, handle.fd, fd, job.index, block, batch,
+                                               check=segment is not None, checksum_base=base,
+                                               skip_lsn=self.live.start_lsn or 0, window=READ_AHEAD_BYTES,
+                                               threads=self.read_ahead or 2))
+                error = None
+                if result['err'] and result['err_stage'] != 1:  # a read failure leaves the stream whole
+                    error = f"{os.strerror(result['err'])} ({native.ERR_STAGES.get(result['err_stage'])})"
+                return result['frames'], result['bytes'], error
+
+            started = time.perf_counter()
+            self.channel.send_raw(write, protocol.PAGE_DATA, f'PAGE_DATA for {job.path}')
+            counts['call_s'] += time.perf_counter() - started
+            self.waits.sent(True, result['write_s'])
+            for key in ('frames', 'bytes'):
+                counts[key] += result[key]
+            for key in ('read_s', 'check_s', 'write_s'):
+                counts[key] += result[key]
+            counts['batches'] += 1
+            sent += result['bytes'] - result['frames'] * (protocol.HEADER.size + protocol.PAGE_HEAD_SIZE)
+            if segment is not None:
+                self._add_check((result['pages_checked'], result['pages_skipped'],
+                                 [[job.path, b] for b in result['failed_blocks']]), result['failures'])
+            if result['err']:  # stage 1: reading the source failed
+                raise TransferError(f"cannot read source file {job.path}: {os.strerror(result['err'])}")
+            start = stop
+            self._look_ahead()
+        return sent
+
+    def _add_check(self, check, failures=None):
+        """A run's (or a batch's) check added to the counts; `failures`, when given, counts more than are listed."""
+        checked, skipped, failed = check
+        counts = self.checksums
+        counts['pages_checked'] += checked
+        counts['pages_skipped'] += skipped
+        counts['failures'] += len(failed) if failures is None else failures
+        room = CHECKSUM_FAILURES_SHOWN - len(counts['first_failures'])
+        counts['first_failures'] += failed[:max(0, room)]
 
     def _start_checksums(self):
         """pg_basebackup's check of the pages it sends (src/backend/backup/basebackup.c), when the cluster has
@@ -1476,6 +1560,9 @@ class _Sender:
             'page_checksums': self.checksums,
             # Whether pgdelta.native was built and loaded here (one call per run for the page digests).
             'native_core': native.load() is not None,
+            # What the native send loop did (live data files; null when it was not used): calls, frames, bytes, and
+            # its time: in the calls, reading and checking (summed over its reader threads), writing the stream.
+            'native_send': self.native_counts,
             'in_place': self.in_place,
             'files': dict(self.files),
             'directories': self.directory_count,

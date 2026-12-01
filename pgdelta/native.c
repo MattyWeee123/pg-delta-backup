@@ -11,10 +11,20 @@
  * pgd_checksum_pages: PostgreSQL's page checksum (src/include/storage/checksum_impl.h, PostgreSQL License)
  *   checked for each 8 KiB page of a run, with pg_basebackup's rules (src/backend/backup/basebackup.c):
  *   a new (all-zero header) page and a page whose LSN is at or past the backup's start are skipped.
+ * pgd_send_runs: a file's runs of pages read, checked and written as PAGE_DATA frames in one call (the native send
+ *   loop, December 1): reader threads fill a ring of buffers while the calling thread writes, so the sending
+ *   thread never returns to Python between runs.
  */
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
 
 /* OpenSSL's SHA256_CTX and its low-level calls (deprecated in 3.0, still exported, ABI-stable). */
 typedef struct {
@@ -27,7 +37,7 @@ int SHA256_Init(SHA256_CTX *c);
 int SHA256_Update(SHA256_CTX *c, const void *data, size_t len);
 int SHA256_Final(unsigned char *md, SHA256_CTX *c);
 
-int pgd_version(void) { return 1; }
+int pgd_version(void) { return 2; }
 
 long pgd_hmac_sha256_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
                             size_t block, unsigned char *out, size_t digest_size)
@@ -166,4 +176,312 @@ long pgd_checksum_pages(const unsigned char *data, size_t len, uint32_t first_bl
     if (skipped)
         *skipped = skips;
     return failures;
+}
+
+
+/* ---- The native send loop ----------------------------------------------------------------------------------- */
+#define FRAME_PAGE_DATA 6 /* pgdelta.protocol.PAGE_DATA */
+#define SHOWN_FAILURES 8
+
+typedef struct {
+    uint64_t first;  /* the run's first page */
+    uint64_t length; /* its bytes (the file's last page may be short) */
+} pgd_run;
+
+typedef struct {
+    /* in */
+    int file_fd;            /* the source file; -1 when it is gone (its pages are zeros, as when it was hashed) */
+    int out_fd;             /* the stream: a socket or a pipe, blocking or not */
+    uint32_t file_index;
+    uint32_t block;
+    const pgd_run *runs;
+    size_t nruns;
+    int check;              /* 1: PostgreSQL page checksums, pg_basebackup's rules */
+    uint32_t checksum_base; /* the block number of the file's page 0 (segment number * blocks per segment) */
+    uint64_t skip_lsn;      /* the backup's start: a page with an LSN at or past it is not checked */
+    size_t window;          /* bytes read ahead of the write */
+    int threads;            /* reader threads */
+    /* out */
+    uint64_t frames, bytes; /* frames written, and their bytes, headers included */
+    uint64_t pages_checked, pages_skipped, failures;
+    uint32_t failed_blocks[SHOWN_FAILURES];
+    uint32_t failed_shown;
+    uint64_t read_ns, check_ns, write_ns; /* read and check summed over the reader threads */
+    int err;                /* errno of the first failure, 0 if none */
+    long err_run;           /* the run it failed at, -1 if none */
+    int err_stage;          /* 1 reading the file, 2 writing the stream, 3 out of memory */
+} pgd_send_job;
+
+typedef struct {
+    pgd_send_job *job;
+    pthread_mutex_t mutex;
+    pthread_cond_t ready_cv, free_cv;
+    unsigned char **slots;
+    long *ready;            /* per slot: the run it holds, ready to write, or -1 */
+    size_t nslots, slot_bytes, next_read, consumed;
+    int stop;
+} pgd_loop;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+/* `length` bytes at `offset`, zeros past the file's end (a file that shrank, or is gone). 0, or an errno. */
+static int read_upto(int fd, unsigned char *buf, size_t length, uint64_t offset)
+{
+    size_t done = 0;
+    while (fd >= 0 && done < length) {
+        ssize_t got = pread(fd, buf + done, length - done, (off_t)(offset + done));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno;
+        }
+        if (got == 0)
+            break;
+        done += (size_t)got;
+    }
+    if (done < length)
+        memset(buf + done, 0, length - done);
+    return 0;
+}
+
+static void fail(pgd_loop *loop, int err, long run, int stage)
+{
+    pgd_send_job *job = loop->job;
+    if (!job->err) {
+        job->err = err;
+        job->err_run = run;
+        job->err_stage = stage;
+    }
+    loop->stop = 1;
+    pthread_cond_broadcast(&loop->ready_cv);
+    pthread_cond_broadcast(&loop->free_cv);
+}
+
+/* One run read into its slot and, if asked, checked; a page that fails is read again once and checked again. */
+static int fill(pgd_loop *loop, size_t index, unsigned char *buf, uint64_t *checked, uint64_t *skipped,
+                uint32_t *failed, uint32_t *nfailed, uint64_t *rns, uint64_t *cns)
+{
+    pgd_send_job *job = loop->job;
+    const pgd_run *run = &job->runs[index];
+    uint64_t t0 = now_ns(), t1;
+    int rc = read_upto(job->file_fd, buf, run->length, run->first * job->block);
+    t1 = now_ns();
+    *rns += t1 - t0;
+    if (rc)
+        return rc;
+    *nfailed = 0;
+    if (job->check && job->block == BLCKSZ) {
+        size_t whole = run->length - run->length % BLCKSZ, pages = whole / BLCKSZ, i;
+        uint32_t bad[256], skips = 0;
+        long failures = pages ? pgd_checksum_pages(buf, whole, job->checksum_base + (uint32_t)run->first,
+                                                   job->skip_lsn, bad, pages < 256 ? pages : 256, &skips) : 0;
+        *checked = pages - skips;
+        *skipped = skips;
+        for (i = 0; failures > 0 && i < (size_t)failures && i < 256; i++) {
+            unsigned char *page = buf + (size_t)bad[i] * BLCKSZ;
+            uint32_t again_bad[1], again_skips;
+            rc = read_upto(job->file_fd, page, BLCKSZ, (run->first + bad[i]) * BLCKSZ);
+            if (rc)
+                return rc;
+            if (pgd_checksum_pages(page, BLCKSZ, job->checksum_base + (uint32_t)(run->first + bad[i]), job->skip_lsn,
+                                   again_bad, 1, &again_skips) > 0)
+                failed[(*nfailed)++] = job->checksum_base + (uint32_t)(run->first + bad[i]);
+        }
+        *cns += now_ns() - t1;
+    }
+    return 0;
+}
+
+static void *reader(void *arg)
+{
+    pgd_loop *loop = arg;
+    pgd_send_job *job = loop->job;
+    uint64_t rns = 0, cns = 0;
+    uint32_t failed[256];
+    pthread_mutex_lock(&loop->mutex);
+    for (;;) {
+        size_t index, slot;
+        uint64_t checked = 0, skipped = 0;
+        uint32_t nfailed = 0, k;
+        int rc;
+        if (loop->stop || loop->next_read >= job->nruns)
+            break;
+        index = loop->next_read++;
+        while (!loop->stop && index - loop->consumed >= loop->nslots)
+            pthread_cond_wait(&loop->free_cv, &loop->mutex);
+        if (loop->stop)
+            break;
+        slot = index % loop->nslots;
+        pthread_mutex_unlock(&loop->mutex);
+        rc = fill(loop, index, loop->slots[slot], &checked, &skipped, failed, &nfailed, &rns, &cns);
+        pthread_mutex_lock(&loop->mutex);
+        if (rc) {
+            fail(loop, rc, (long)index, 1);
+            break;
+        }
+        job->pages_checked += checked;
+        job->pages_skipped += skipped;
+        job->failures += nfailed;
+        for (k = 0; k < nfailed && job->failed_shown < SHOWN_FAILURES; k++)
+            job->failed_blocks[job->failed_shown++] = failed[k];
+        loop->ready[slot] = (long)index;
+        pthread_cond_broadcast(&loop->ready_cv);
+    }
+    job->read_ns += rns;
+    job->check_ns += cns;
+    pthread_mutex_unlock(&loop->mutex);
+    return NULL;
+}
+
+/* All of iov written to fd, waiting for room when it is non-blocking. 0, or an errno. */
+static int write_all(int fd, struct iovec *iov, int count)
+{
+    while (count > 0) {
+        ssize_t put = writev(fd, iov, count);
+        if (put < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd p = {fd, POLLOUT, 0};
+                if (poll(&p, 1, -1) < 0 && errno != EINTR)
+                    return errno;
+                continue;
+            }
+            return errno;
+        }
+        while (count > 0 && (size_t)put >= iov->iov_len) {
+            put -= (ssize_t)iov->iov_len;
+            iov++;
+            count--;
+        }
+        if (count > 0 && put > 0) {
+            iov->iov_base = (char *)iov->iov_base + put;
+            iov->iov_len -= (size_t)put;
+        }
+    }
+    return 0;
+}
+
+static void put_be32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void put_be64(unsigned char *p, uint64_t v) { put_be32(p, (uint32_t)(v >> 32)); put_be32(p + 4, (uint32_t)v); }
+
+/* The runs of one file, read on `threads` threads up to `window` bytes ahead, written in order as PAGE_DATA frames
+ * (pgdelta.protocol: a 5-byte header, size and type, then the file index, the first page and the pages). Returns
+ * 0, or -1 with job->err, err_run and err_stage set; job->frames and bytes say what was written before it. */
+int pgd_send_runs(pgd_send_job *job)
+{
+    pgd_loop loop;
+    pthread_t threads[16];
+    size_t i, longest = 0, started = 0;
+    int nthreads = job->threads < 1 ? 1 : (job->threads > 16 ? 16 : job->threads);
+
+    job->frames = job->bytes = job->pages_checked = job->pages_skipped = job->failures = 0;
+    job->failed_shown = 0;
+    job->read_ns = job->check_ns = job->write_ns = 0;
+    job->err = 0;
+    job->err_run = -1;
+    job->err_stage = 0;
+    if (job->nruns == 0)
+        return 0;
+    for (i = 0; i < job->nruns; i++)
+        if (job->runs[i].length > longest)
+            longest = job->runs[i].length;
+    memset(&loop, 0, sizeof loop);
+    loop.job = job;
+    loop.slot_bytes = longest;
+    loop.nslots = job->window / (longest ? longest : 1);
+    if (loop.nslots < 2)
+        loop.nslots = 2;
+    if (loop.nslots > job->nruns)
+        loop.nslots = job->nruns;
+    if ((size_t)nthreads > loop.nslots)
+        nthreads = (int)loop.nslots;
+    loop.slots = calloc(loop.nslots, sizeof *loop.slots);
+    loop.ready = malloc(loop.nslots * sizeof *loop.ready);
+    if (!loop.slots || !loop.ready) {
+        free(loop.slots);
+        free(loop.ready);
+        job->err = ENOMEM;
+        job->err_stage = 3;
+        return -1;
+    }
+    for (i = 0; i < loop.nslots; i++) {
+        loop.ready[i] = -1;
+        if (!(loop.slots[i] = malloc(longest ? longest : 1))) {
+            job->err = ENOMEM;
+            job->err_stage = 3;
+            goto out;
+        }
+    }
+    pthread_mutex_init(&loop.mutex, NULL);
+    pthread_cond_init(&loop.ready_cv, NULL);
+    pthread_cond_init(&loop.free_cv, NULL);
+    for (i = 0; i < (size_t)nthreads; i++)
+        if (pthread_create(&threads[i], NULL, reader, &loop) == 0)
+            started++;
+    if (!started) {
+        job->err = EAGAIN;
+        job->err_stage = 3;
+        goto done;
+    }
+    for (i = 0; i < job->nruns; i++) {
+        size_t slot = i % loop.nslots;
+        unsigned char head[17];
+        struct iovec iov[2];
+        uint64_t t0;
+        int rc;
+        pthread_mutex_lock(&loop.mutex);
+        while (!loop.stop && loop.ready[slot] != (long)i)
+            pthread_cond_wait(&loop.ready_cv, &loop.mutex);
+        if (loop.ready[slot] != (long)i) {
+            pthread_mutex_unlock(&loop.mutex);
+            break;
+        }
+        pthread_mutex_unlock(&loop.mutex);
+        put_be32(head, (uint32_t)(12 + job->runs[i].length));
+        head[4] = FRAME_PAGE_DATA;
+        put_be32(head + 5, job->file_index);
+        put_be64(head + 9, job->runs[i].first);
+        iov[0].iov_base = head;
+        iov[0].iov_len = sizeof head;
+        iov[1].iov_base = loop.slots[slot];
+        iov[1].iov_len = job->runs[i].length;
+        t0 = now_ns();
+        rc = write_all(job->out_fd, iov, 2);
+        job->write_ns += now_ns() - t0;
+        pthread_mutex_lock(&loop.mutex);
+        if (rc) {
+            fail(&loop, rc, (long)i, 2);
+            pthread_mutex_unlock(&loop.mutex);
+            break;
+        }
+        job->frames++;
+        job->bytes += sizeof head + job->runs[i].length;
+        loop.ready[slot] = -1;
+        loop.consumed = i + 1;
+        pthread_cond_broadcast(&loop.free_cv);
+        pthread_mutex_unlock(&loop.mutex);
+    }
+    pthread_mutex_lock(&loop.mutex);
+    loop.stop = 1;
+    pthread_cond_broadcast(&loop.free_cv);
+    pthread_cond_broadcast(&loop.ready_cv);
+    pthread_mutex_unlock(&loop.mutex);
+    for (i = 0; i < started; i++)
+        pthread_join(threads[i], NULL);
+done:
+    pthread_cond_destroy(&loop.ready_cv);
+    pthread_cond_destroy(&loop.free_cv);
+    pthread_mutex_destroy(&loop.mutex);
+out:
+    for (i = 0; i < loop.nslots; i++)
+        free(loop.slots[i]);
+    free(loop.slots);
+    free(loop.ready);
+    return job->err ? -1 : 0;
 }

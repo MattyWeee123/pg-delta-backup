@@ -21,7 +21,7 @@ import sysconfig
 SOURCE = Path(__file__).with_name('native.c')
 LIBRARY = Path(__file__).with_name('_native' + ('.dylib' if sys.platform == 'darwin' else '.so'))
 DISABLE_ENV = 'PGDELTA_NO_NATIVE'  # set to 1: the Python code paths only (tests compare the two)
-VERSION = 1
+VERSION = 2  # 2: pgd_send_runs
 BLCKSZ = 8192
 
 _library = None
@@ -80,6 +80,8 @@ def load():
                                            ctypes.POINTER(ctypes.c_uint32)]
     library.pgd_page_checksum.restype = ctypes.c_uint16
     library.pgd_page_checksum.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    library.pgd_send_runs.restype = ctypes.c_int
+    library.pgd_send_runs.argtypes = [ctypes.POINTER(SendJob)]
     _library = library
     return library
 
@@ -120,6 +122,43 @@ def checksum_pages(library, data, first_blkno, skip_lsn, max_bad=64):
     if failures < 0:
         raise ValueError('checksum_pages needs whole pages')
     return failures, list(bad[:min(failures, max_bad)]), skipped.value
+
+
+class Run(ctypes.Structure):
+    _fields_ = [('first', ctypes.c_uint64), ('length', ctypes.c_uint64)]
+
+
+class SendJob(ctypes.Structure):
+    """native.c's pgd_send_job, field for field."""
+    _fields_ = [('file_fd', ctypes.c_int), ('out_fd', ctypes.c_int), ('file_index', ctypes.c_uint32),
+                ('block', ctypes.c_uint32), ('runs', ctypes.POINTER(Run)), ('nruns', ctypes.c_size_t),
+                ('check', ctypes.c_int), ('checksum_base', ctypes.c_uint32), ('skip_lsn', ctypes.c_uint64),
+                ('window', ctypes.c_size_t), ('threads', ctypes.c_int),
+                ('frames', ctypes.c_uint64), ('bytes', ctypes.c_uint64), ('pages_checked', ctypes.c_uint64),
+                ('pages_skipped', ctypes.c_uint64), ('failures', ctypes.c_uint64),
+                ('failed_blocks', ctypes.c_uint32 * 8), ('failed_shown', ctypes.c_uint32),
+                ('read_ns', ctypes.c_uint64), ('check_ns', ctypes.c_uint64), ('write_ns', ctypes.c_uint64),
+                ('err', ctypes.c_int), ('err_run', ctypes.c_long), ('err_stage', ctypes.c_int)]
+
+
+ERR_STAGES = {1: 'reading the file', 2: 'writing the stream', 3: 'starting (memory or threads)'}
+
+
+def send_runs(library, file_fd, out_fd, file_index, block, runs, *, check=False, checksum_base=0, skip_lsn=0,
+              window=64 << 20, threads=8):
+    """A file's runs [(first page, bytes)] read, checked and written to `out_fd` as PAGE_DATA frames in one call,
+    with the interpreter's lock released throughout (native.c pgd_send_runs). Returns the job's results as a dict;
+    'err' is non-zero when it stopped early ('err_run', 'err_stage' say where), after 'frames' frames."""
+    array = (Run * max(1, len(runs)))(*[Run(first, length) for first, length in runs])
+    job = SendJob(file_fd=-1 if file_fd is None else file_fd, out_fd=out_fd, file_index=file_index, block=block,
+                  runs=array, nruns=len(runs), check=1 if check else 0, checksum_base=checksum_base,
+                  skip_lsn=skip_lsn, window=window, threads=threads)
+    library.pgd_send_runs(ctypes.byref(job))
+    return {'frames': job.frames, 'bytes': job.bytes, 'pages_checked': job.pages_checked,
+            'pages_skipped': job.pages_skipped, 'failures': job.failures,
+            'failed_blocks': list(job.failed_blocks[:job.failed_shown]),
+            'read_s': job.read_ns / 1e9, 'check_s': job.check_ns / 1e9, 'write_s': job.write_ns / 1e9,
+            'err': job.err, 'err_run': job.err_run, 'err_stage': job.err_stage}
 
 
 if __name__ == '__main__':

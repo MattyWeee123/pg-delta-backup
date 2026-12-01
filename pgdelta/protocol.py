@@ -73,8 +73,8 @@ class Counter:
         self.frames = dict.fromkeys(MESSAGES, 0)
         self.bytes = dict.fromkeys(MESSAGES, 0)
 
-    def add(self, code, size):
-        self.frames[code] += 1
+    def add(self, code, size, frames=1):
+        self.frames[code] += frames
         self.bytes[code] += size
 
     @property
@@ -144,6 +144,40 @@ class Channel:
             finally:
                 self.sending_since = None
             self.sent.add(code, HEADER.size + size)
+
+    def raw_fd(self):
+        """The file descriptor the frames go out on, for pgdelta.native's send loop: a socket or a pipe, written
+        directly; None when the bytes must pass through Python (TLS) or send() is overridden (a test's channel)."""
+        if type(self).send is not Channel.send:
+            return None
+        try:
+            return self._writer.fileno()
+        except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both OSError and ValueError
+            return None
+
+    def send_raw(self, write, code, describe):
+        """Run write(fd) to put frames of type `code` on the stream itself, under the send lock, after every frame
+        sent so far is flushed. `write` returns (frames, bytes, error or None); the frames written are counted, and
+        an error breaks the stream (a frame may be cut off) and is raised as ChannelClosed."""
+        with self._lock:
+            if self.aborted:
+                raise ChannelClosed(f'cannot send {describe}: the connection was aborted')
+            if self._broken:
+                raise ChannelClosed(f'cannot send {describe}: an earlier frame was cut off')
+            self.sending_since = time.monotonic()
+            try:
+                self._writer.flush()
+                frames, size, error = write(self._writer.fileno())
+            except (OSError, ValueError) as exc:
+                self._broken = True
+                raise ChannelClosed(f'cannot send {describe}: {exc}') from exc
+            finally:
+                self.sending_since = None
+            if frames:
+                self.sent.add(code, size, frames)
+            if error is not None:
+                self._broken = True
+                raise ChannelClosed(f'cannot send {describe}: {error}')
 
     def abort(self):
         """End the stream now, from any thread: what is blocked on the peer fails, and nothing more is sent."""
