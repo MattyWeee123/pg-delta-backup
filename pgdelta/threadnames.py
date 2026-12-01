@@ -36,5 +36,6 @@ def install():
         return original(self)
 
     run.pgdelta_names = True
+    run.pgdelta_original = original
     threading.Thread.run = run
     return True

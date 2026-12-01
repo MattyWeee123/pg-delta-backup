@@ -10,8 +10,10 @@ from pgdelta import threadnames
 
 class ThreadNameTests(unittest.TestCase):
     def test_threads_are_named_in_the_os_where_it_applies(self):
-        original = threading.Thread.run
-        self.addCleanup(setattr, threading.Thread, 'run', original)
+        current = threading.Thread.run
+        self.addCleanup(setattr, threading.Thread, 'run', current)
+        # Another test (the command line's) may have installed the names already: start from the plain run.
+        threading.Thread.run = getattr(current, 'pgdelta_original', current)
         calls = []
 
         class Libc:
