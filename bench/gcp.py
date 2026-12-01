@@ -65,7 +65,7 @@ def active_benchmarks() -> list[dict]:
     return json.loads(out.stdout or '[]') if out.returncode == 0 else []
 
 
-def preflight(cfg: RunConfig) -> dict:
+def preflight(cfg: RunConfig, alongside: bool = False) -> dict:
     """Everything to know before creating VMs: the estimate, problems that block the run, warnings."""
     from viz.runs import DEFAULT_ROOTS
     report = {'estimate': cost.estimate(cfg, root=DEFAULT_ROOTS[0]), 'problems': [], 'warnings': [], 'quota': {}}
@@ -103,8 +103,12 @@ def preflight(cfg: RunConfig) -> dict:
     others = active_benchmarks()
     if others:
         names = ', '.join(f"{o['name']} ({o.get('status')})" for o in others)
-        report['problems'].append(f'another benchmark is running (one at a time): {names}. '
-                                  f'If it is stale, `python -m bench cleanup --all` deletes benchmark VMs.')
+        if alongside:  # --alongside: in parallel, within the quota checked above against what they use
+            report['warnings'].append(f'running alongside another benchmark: {names}')
+        else:
+            report['problems'].append(f'another benchmark is running (one at a time): {names}. '
+                                      f'If it is stale, `python -m bench cleanup --all` deletes benchmark VMs; '
+                                      f'--alongside runs in parallel within the quota.')
     if not report['estimate']['machine_known']:
         report['warnings'].append(f'no price on file for {cfg.machine}: the dollar estimate assumes $0.30/hour')
     return report

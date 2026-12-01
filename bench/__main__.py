@@ -43,6 +43,9 @@ def main(argv=None) -> int:
     run.add_argument('--publish', action='store_true', help='commit the run to branch runs/<name> and open a PR')
     run.add_argument('--yes', action='store_true', help='gcp: create the VMs without asking')
     run.add_argument('--keep-vms', action='store_true', help="gcp: don't delete the VMs (they still expire)")
+    run.add_argument('--alongside', action='store_true',
+                        help='start even while another benchmark\'s VMs exist (the quota is still '
+                             'checked against what they use): two sessions in parallel')
     run.add_argument('--work', type=Path, default=Path('demo-work'), help='laptop: scratch directory')
     run.add_argument('--pgbin', help='laptop: PostgreSQL binaries (default: pg_config --bindir)')
     est = commands.add_parser('estimate', help='gcp: the cost, quota and checks, without creating anything')
@@ -74,7 +77,7 @@ def main(argv=None) -> int:
         estimate = None
         if cfg.where == 'gcp':
             from bench.gcp import preflight
-            check = preflight(cfg)
+            check = preflight(cfg, alongside=getattr(args, 'alongside', False))
             estimate = check['estimate']
             print(f"bench: {cfg.name}: two {cfg.machine} VMs, about {estimate['minutes']} min and "
                   f"${estimate['dollars']} ({estimate['note']})")
