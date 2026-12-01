@@ -226,7 +226,7 @@ class SnapshotRun(unittest.TestCase):
     def test_offcpu_under_load_leaves_the_backends_out(self):
         from bench.monitor.session import OFFCPU_COMMS_UNDER_LOAD
         loaded = Monitor({}, offcpu_comms=OFFCPU_COMMS_UNDER_LOAD).start_profilers('source', 'pgdelta-inplace')
-        self.assertIn('--comm pg_basebackup --comm python3 >', loaded)
+        self.assertIn("--comm pg_basebackup --comm python3 --comm 'pgdelta-*' --comm pg_receivewal >", loaded)
         self.assertNotIn('--comm postgres', loaded)
         self.assertIn('--comm postgres', Monitor({}).start_profilers('source', 'pgdelta-inplace'))
 

@@ -630,6 +630,12 @@ def check_copy(vm, target, checks, pgbin):
     """Start the copy (it recovers from its own WAL), then TPC-C's consistency conditions and, if asked,
     pg_amcheck. Every condition counts its violations; all must be zero."""
     result = {'checks': checks}
+    # Before it starts (recovery changes its files): PostgreSQL's own check of a copy that carries a
+    # backup_manifest (pgdelta's live copies, pgdelta.manifest): every file and size, and its WAL parses.
+    has_manifest = vm.ssh(f'test -f {target}/backup_manifest && echo yes || true', check=False).strip() == 'yes'
+    if has_manifest:
+        out = vm.ssh(f'{pgbin}/pg_verifybackup {target} 2>&1 && echo VERIFY_OK', check=False, timeout=24 * 3600)
+        result['verifybackup'] = 'ok' if 'VERIFY_OK' in out else out[-600:]
     started = time.time()
     _start(vm, pgbin, target, port=5434, extra='-c listen_addresses= -c max_connections=50 -c shared_buffers=1GB')
     result['start_s'] = round(time.time() - started, 1)
@@ -646,7 +652,8 @@ def check_copy(vm, target, checks, pgbin):
         _stop(vm, pgbin, target, check=False)
     c = result.get('consistency', {})
     result['ok'] = (('consistency' not in checks or (c.get('districts', 0) > 0 and all(
-        v == 0 for k, v in c.items() if k != 'districts'))) and result.get('amcheck', 'ok') == 'ok')
+        v == 0 for k, v in c.items() if k != 'districts'))) and result.get('amcheck', 'ok') == 'ok'
+        and result.get('verifybackup', 'ok') == 'ok')
     return result
 
 

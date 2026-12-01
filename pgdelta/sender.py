@@ -1474,6 +1474,8 @@ class _Sender:
             'live': self._live_summary(),
             # pg_basebackup's check of the pages sent (live sources only; null otherwise).
             'page_checksums': self.checksums,
+            # Whether pgdelta.native was built and loaded here (one call per run for the page digests).
+            'native_core': native.load() is not None,
             'in_place': self.in_place,
             'files': dict(self.files),
             'directories': self.directory_count,

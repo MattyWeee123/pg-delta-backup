@@ -114,6 +114,8 @@ class Folding(unittest.TestCase):
         self.assertEqual(stacks['python3:7;_PyEval;schedule'], 30)
         self.assertEqual(len(stacks), 2)  # the quoted program line is not an entry
         self.assertIn('args.prev_comm == "pg_basebackup"', collapse.offcpu_program(['pg_basebackup']))
+        # pgdelta's named threads (pgdelta.threadnames) by prefix
+        self.assertIn('strncmp(args.prev_comm, "pgdelta-", 8) == 0', collapse.offcpu_program(['pgdelta-*']))
 
     def test_top_frames(self):
         stacks = collapse.read_folded('a;b;c 6\na;b 2\nx 2\n')
@@ -313,6 +315,31 @@ class HammerRun(unittest.TestCase):
         vm.violations = 2
         self.assertFalse(hammer.check_copy(vm, '/data/Bw', ['consistency'], '/pg')['ok'])
         self.assertTrue(any('pg_ctl -D /data/Bw -m fast' in c for c in calls))  # always stopped again
+
+    def test_a_copy_with_a_manifest_must_pass_pg_verifybackup_first(self):
+        from bench import hammer
+        calls = []
+
+        class VM:
+            verified = True
+
+            def ssh(self, command, check=True, timeout=None):
+                calls.append(command)
+                if command.startswith('test -f'):
+                    return 'yes\n'
+                if 'pg_verifybackup' in command:
+                    return 'backup successfully verified\nVERIFY_OK\n' if self.verified else 'error: "PG_VERSION" is missing'
+                return 'AMCHECK_OK\n' if 'pg_amcheck' in command else ''
+
+        vm = VM()
+        result = hammer.check_copy(vm, '/data/Bw', ['amcheck'], '/pg')
+        self.assertEqual((result['ok'], result['verifybackup']), (True, 'ok'))
+        verify, start = (next(i for i, c in enumerate(calls) if key in c) for key in ('pg_verifybackup', 'pg_ctl'))
+        self.assertLess(verify, start)  # before recovery changes the files
+        vm.verified = False
+        result = hammer.check_copy(vm, '/data/Bw', ['amcheck'], '/pg')
+        self.assertFalse(result['ok'])
+        self.assertIn('PG_VERSION', result['verifybackup'])
 
     def test_driver_copies_its_script_in(self):
         from bench import hammer

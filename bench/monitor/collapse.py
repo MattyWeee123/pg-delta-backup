@@ -40,7 +40,13 @@ HEADER = re.compile(r'^\s*(.+?)\s+\d+(?:/\d+)?\s+\[\d+\]')  # comm (may hold spa
 
 
 def offcpu_program(comms):
-    condition = ' || '.join(f'args.prev_comm == "{c}"' for c in comms) or '0'
+    """The bpftrace program for these thread names; one ending in '*' is a prefix ("pgdelta-*": every thread
+    pgdelta names, pgdelta.threadnames)."""
+    def match(comm):
+        if comm.endswith('*'):
+            return f'strncmp(args.prev_comm, "{comm[:-1]}", {len(comm) - 1}) == 0'
+        return f'args.prev_comm == "{comm}"'
+    condition = ' || '.join(match(c) for c in comms) or '0'
     return OFFCPU.format(condition=condition)
 
 

@@ -395,7 +395,11 @@ def offcpu_by_process(stacks, host_records):
             continue
         while frames and SCHEDULER.match(frames[-1]):
             frames.pop()
-        out[';'.join([_group(cmd) if cmd else root.rsplit(':', 1)[0], *frames])] += us
+        comm = root.rsplit(':', 1)[0]
+        group = _group(cmd) if cmd else comm
+        if comm.startswith('pgdelta-'):  # a pgdelta thread the OS knows by name (pgdelta.threadnames)
+            group = f'{group}/{comm}'
+        out[';'.join([group, *frames])] += us
     return out
 
 

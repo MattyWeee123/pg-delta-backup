@@ -31,10 +31,11 @@ OPTIONS = {'enabled': True,         # everything below; off: only the 0.1 s gaug
 PERF_HZ, PYSPY_HZ = 49, 49  # py-spy at 99 Hz cost about a fifth of a vCPU in the smoke test
 # The device behind /data; a bind mount or volume prints as '/dev/vdb1[/path]', so the bracket goes.
 DATA_DEVICE = "$(basename \"$(realpath \"$(findmnt -no SOURCE /data | sed 's/\\[.*//')\")\")"
-OFFCPU_COMMS = ('pg_basebackup', 'python3', 'postgres')
+# python3 is a pgdelta main thread (or a hashing process); pgdelta-* its other threads (pgdelta.threadnames).
+OFFCPU_COMMS = ('pg_basebackup', 'python3', 'pgdelta-*', 'pg_receivewal', 'postgres')
 # Under a HammerDB load the source runs hundreds of postgres backends: tracing them all filled 16 GB of off-CPU
 # stacks in one 50 GB run and broke the fetch. So only the copies' own client processes are traced there.
-OFFCPU_COMMS_UNDER_LOAD = ('pg_basebackup', 'python3')
+OFFCPU_COMMS_UNDER_LOAD = ('pg_basebackup', 'python3', 'pgdelta-*', 'pg_receivewal')
 INSTALL = """set -e
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y fio iperf3 linux-perf bpftrace python3-pip > /dev/null
 python3 -m pip install -q --user --break-system-packages py-spy > /dev/null
@@ -86,7 +87,7 @@ class Monitor:
             cmd += [f'sudo nohup perf record -F {PERF_HZ} -g -a -o {d}/perf-{role}.data > {d}/perf.log 2>&1 '
                     f'< /dev/null &', f'echo $! > {d}/perf.pid']
         if self.opts['offcpu']:
-            comms = ' '.join(f'--comm {c}' for c in self.offcpu_comms)
+            comms = ' '.join(f'--comm {shlex.quote(c)}' for c in self.offcpu_comms)  # 'pgdelta-*' unglobbed
             cmd += [f'python3 {CODE}/collapse.py offcpu-script {comms} > {d}/offcpu.bt',
                     f'sudo nohup bpftrace -o {d}/offcpu-{role}.txt {d}/offcpu.bt > {d}/bpftrace.log 2>&1 < /dev/null &',
                     f'echo $! > {d}/bpftrace.pid',

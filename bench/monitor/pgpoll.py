@@ -40,7 +40,8 @@ FAST = """SELECT json_build_object(
  'waits', (SELECT coalesce(json_agg(w), '[]') FROM (SELECT backend_type, wait_event_type, wait_event, state,
      count(*) AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY 1, 2, 3, 4) w),
  'senders', (SELECT coalesce(json_agg(s), '[]') FROM (SELECT a.pid, a.application_name, a.wait_event_type,
-     a.wait_event, a.state, ssl.ssl, ssl.version, r.state AS replication, r.sent_lsn::text AS sent_lsn
+     a.wait_event, a.state, ssl.ssl, ssl.version, r.state AS replication, r.sent_lsn::text AS sent_lsn,
+     r.write_lsn::text AS write_lsn, r.flush_lsn::text AS flush_lsn
      FROM pg_stat_activity a LEFT JOIN pg_stat_ssl ssl USING (pid) LEFT JOIN pg_stat_replication r USING (pid)
      WHERE a.backend_type = 'walsender') s),
  'db', (SELECT json_object_agg(datname, json_build_array(xact_commit, xact_rollback, blks_read, blks_hit,

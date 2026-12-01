@@ -11,7 +11,8 @@ import tempfile
 import time
 import traceback
 
-from pgdelta import datadir, flush, inplace, live, placement, prefetch, receiver, sender, transport, walstream
+from pgdelta import (datadir, flush, inplace, live, placement, prefetch, receiver, sender, threadnames, transport,
+                     walstream)
 from pgdelta.errors import EXIT_TRANSFER_FAILURE, InvalidInput, PgDeltaError, TransferError
 from pgdelta.hashing import ALGORITHMS, DEFAULT_ALGORITHM, NODE_BLOCKS
 from pgdelta.identity import read_identity
@@ -715,6 +716,7 @@ def main(argv=None, launched=None):
     launched = time.perf_counter() if launched is None else launched
     args = resolve_jobs(build_parser().parse_args(argv))
     args.launched = launched
+    threadnames.install()  # per-thread profiling can tell pgdelta's threads apart (Linux)
     signal.signal(signal.SIGTERM, _terminate)
     try:
         return args.func(args)
