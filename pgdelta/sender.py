@@ -329,9 +329,9 @@ class _ReadAhead:
     count, bytes) in the order they are sent."""
 
     def __init__(self, reader, runs, threads, window, block):
-        self.reader, self.runs, self.block, self.window = reader, iter(runs), block, window
+        self.reader, self.queue, self.block, self.window = reader, deque(runs), block, window
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix='pgdelta-read')
-        self.pending, self.handles, self.inflight, self.exhausted = deque(), {}, 0, False
+        self.pending, self.handles, self.inflight = deque(), {}, 0
         self.wait_seconds, self.reads = 0.0, 0
         try:
             self._fill()
@@ -339,13 +339,14 @@ class _ReadAhead:
             self.close()
             raise
 
+    def add(self, runs):
+        """More runs, read after those already queued (the next file's, in one pipeline across files)."""
+        self.queue.extend(runs)
+        self._fill()
+
     def _fill(self):
-        while not self.exhausted and (self.inflight < self.window or not self.pending):
-            try:
-                index, entry, first, count, length = next(self.runs)
-            except StopIteration:
-                self.exhausted = True
-                return
+        while self.queue and (self.inflight < self.window or not self.pending):
+            index, entry, first, count, length = self.queue.popleft()
             handle = self.handles.get(index)
             if handle is None:
                 handle = self.handles[index] = self.reader.open(entry)
@@ -508,6 +509,17 @@ class _Planner:
                 raise self.error
             raise TransferError('hashing ahead ended before every file was planned')
 
+    def ready(self):
+        """The next planned job if there is one now, without taking it or waiting (_Sender._look_ahead)."""
+        with self.cond:
+            return self.jobs[0] if self.jobs else None
+
+    def take_ready(self, job):
+        with self.cond:
+            if not self.jobs or self.jobs[0] is not job:
+                raise TransferError('internal error: the planned job looked ahead at is no longer next')
+            self.jobs.popleft()
+
     def sent(self, job):
         with self.cond:
             self.ahead -= job.entry.size
@@ -531,7 +543,9 @@ class _Sender:
         # _send_files calls); what all its planners did.
         self.hash_ahead, self.planner = hash_ahead, None
         self.hash_ahead_counts = {'bytes': hash_ahead, 'room_wait_seconds': 0.0, 'plan_wait_seconds': 0.0,
-                                  'most_ahead_bytes': 0, 'read_ahead_reads': 0, 'read_ahead_wait_seconds': 0.0}
+                                  'most_ahead_bytes': 0, 'read_ahead_reads': 0, 'read_ahead_wait_seconds': 0.0,
+                                  # files whose reads began while the file before them was still being sent
+                                  'files_looked_ahead': 0}
         # --read-ahead: with --hash-ahead, the pages each file sends are read on this many threads ahead of sending (0:
         # one run at a time in the sending thread).
         self.read_ahead = read_ahead
@@ -557,6 +571,8 @@ class _Sender:
         self.checkpoint = checkpoint
         self.live = self.reader = self.watch = None
         self.wal_streamed = False  # ACCEPT "wal_stream": the receiver streams the WAL (pgdelta.walstream)
+        # --hash-ahead with --read-ahead: one read-ahead for every file, and the next file's pages, looked ahead at.
+        self.shared_ahead, self.prepared = None, None
         # pg_basebackup's check of the pages it sends, for a live source with data checksums (_start_checksums).
         self.checksums, self.checksum_library, self.blocks_per_segment = None, None, None
         self.appended = []
@@ -844,13 +860,25 @@ class _Sender:
         --hash-ahead, hashed on the planner's thread up to hash_ahead bytes ahead (_Planner)."""
         if self.hash_ahead:
             self.planner, finished = _Planner(self, entries, first_index, self.hash_ahead), False
+            if self.read_ahead and not self.subpage_used:
+                self.shared_ahead = _ReadAhead(self.reader or _FileReader(self._source_file), [], self.read_ahead,
+                                               READ_AHEAD_BYTES, self.block)
             try:
                 for _ in range(len(entries)):
-                    job = self.planner.take()
-                    self._finish(job)
+                    if self.prepared is not None:
+                        job, prepared = self.prepared
+                        self.prepared = None
+                    else:
+                        job, prepared = self.planner.take(), None
+                    self._finish(job, prepared)
                     self.planner.sent(job)
                 finished = True
             finally:
+                ahead, self.shared_ahead, self.prepared = self.shared_ahead, None, None
+                if ahead is not None:
+                    ahead.close()
+                    self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
+                    self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
                 planner, self.planner = self.planner, None
                 # Every file planned: the thread has ended. After a failure it may be hashing or waiting for the
                 # receiver; it is a daemon and stops at its next check, so the failure is reported now.
@@ -1007,8 +1035,67 @@ class _Sender:
         while planner is not None and planner.requests:
             self._send(protocol.LEAF_REQUEST, planner.requests.popleft())
 
-    def _finish(self, job):
+    def _finish(self, job, prepared=None):
+        """Send a planned file's differing pages, then FILE_DONE. `prepared`: (pages, old blocks, read-ahead)
+        when _look_ahead worked them out while the previous file was sent."""
         self._send_requests()
+        tree = job.tree
+        if prepared is None:
+            pages, old = self._job_pages(job)
+            ahead = self._read_ahead_for(job, pages)
+        else:
+            pages, old, ahead = prepared
+        self.ahead_now = ahead
+        try:
+            if self.reader is not None:
+                sent_bytes = self._send_live_pages(job, pages, old, ahead) if pages else 0
+            else:
+                sent_bytes = self._send_pages(job, pages, old, ahead) if pages else 0
+        finally:
+            self.ahead_now = None
+            if ahead is not None and ahead is self.shared_ahead:
+                ahead.done(job.index)
+            elif ahead is not None:
+                ahead.close()
+                self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
+                self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
+        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size))
+        self._count(job, len(pages), sent_bytes)
+
+    def _leaves_ready(self, job):
+        """Whether every leaf digest of B that `job`'s pages need has arrived."""
+        leaves = self.inbox.leaves
+        return all((job.index, node) in leaves for node in job.plan.descend)
+
+    def _look_ahead(self):
+        """While a file is sent: once the next planned file's pages are known (its leaf digests from B have all
+        arrived), its runs join the shared read-ahead, so reading goes on past the end of this file."""
+        if self.shared_ahead is None or self.prepared is not None or self.planner is None:
+            return
+        job = self.planner.ready()
+        if job is None or not self._leaves_ready(job):
+            return
+        self.planner.take_ready(job)
+        pages, old = self._job_pages(job)
+        self.prepared = (job, (pages, old, self._read_ahead_for(job, pages)))
+        self.hash_ahead_counts['files_looked_ahead'] += 1
+
+    def _read_ahead_for(self, job, pages):
+        """The read-ahead for a planned file's pages: the shared one, fed its runs; else one of its own."""
+        if not pages or self.planner is None or not self.read_ahead:
+            return None
+        # Hashing ran ahead, so these pages may have left the page cache: read them on read_ahead threads.
+        tree = job.tree
+        runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
+                for first, count in matching.runs(pages, self.max_run)]
+        if self.shared_ahead is not None:
+            self.shared_ahead.add(runs)
+            return self.shared_ahead
+        return _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead, READ_AHEAD_BYTES,
+                          self.block)
+
+    def _job_pages(self, job):
+        """(sorted pages of `job` to send, B's old blocks or None): B's leaf digests waited for and compared."""
         tree, plan = job.tree, job.plan
         pages, blocks = [], {}
         for node in plan.descend:
@@ -1023,28 +1110,7 @@ class _Sender:
         for node in plan.whole:
             pages += matching.node_pages(tree, node)
         pages.sort()
-        old = self._old_blocks(job, blocks) if self.subpage_used else None
-        ahead = None
-        if pages and self.planner is not None and self.read_ahead:
-            # Hashing ran ahead, so these pages may have left the page cache: read them on read_ahead threads.
-            runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
-                    for first, count in matching.runs(pages, self.max_run)]
-            ahead = _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead,
-                               READ_AHEAD_BYTES, self.block)
-        self.ahead_now = ahead
-        try:
-            if self.reader is not None:
-                sent_bytes = self._send_live_pages(job, pages, old, ahead) if pages else 0
-            else:
-                sent_bytes = self._send_pages(job, pages, old, ahead) if pages else 0
-        finally:
-            self.ahead_now = None
-            if ahead is not None:
-                ahead.close()
-                self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
-                self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
-        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size))
-        self._count(job, len(pages), sent_bytes)
+        return pages, (self._old_blocks(job, blocks) if self.subpage_used else None)
 
     def _block_digests(self, job, node, basis_pages):
         """B's block digests for the pages of `node` (--subpage), checked against the pages B has there."""
@@ -1069,7 +1135,7 @@ class _Sender:
         return old
 
     def _send_pages(self, job, pages, old=None, ahead=None):
-        """`ahead`, a _ReadAhead of exactly these runs (--hash-ahead with --read-ahead), reads them instead."""
+        """`ahead`, a _ReadAhead holding these runs next (--hash-ahead with --read-ahead), reads them instead."""
         sent = 0
         try:
             fd = open_regular(self._source_file(job.path))
@@ -1087,6 +1153,7 @@ class _Sender:
                 self._send_requests()
                 self._send_run(job.index, first, data, old)
                 sent += length
+                self._look_ahead()
             self._drain_runs()
         finally:
             os.close(fd)
@@ -1118,6 +1185,7 @@ class _Sender:
                 self._send_requests()
                 self._send_run(job.index, first, data, old)
                 sent += length
+                self._look_ahead()
             self._drain_runs()
         finally:
             handle.close()

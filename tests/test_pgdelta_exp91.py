@@ -109,6 +109,17 @@ class HashAheadTests(InPlaceTestCase):
         self.assertGreater(outcome.sender['hash_ahead']['read_ahead_reads'], 0)
         settle(self)
 
+    def test_one_read_ahead_runs_across_files(self):
+        # The next planned file's runs join the read-ahead while this file's are still being sent; nothing sent
+        # or written changes (every refresh equals the source, as above).
+        heavy_trees(self.source, self.basis)
+        outcome = transfer(self.source, self.basis, None, **self.options(hash_ahead=1 << 30, read_ahead=3))
+        self.assert_refreshed(outcome)
+        counts = outcome.sender['hash_ahead']
+        self.assertGreater(counts['files_looked_ahead'], 0)
+        self.assertGreater(counts['read_ahead_reads'], counts['files_looked_ahead'])
+        settle(self)
+
     def test_a_planning_failure_ends_the_run_and_leaves_b_blocked(self):
         pg_shapes(self.source, self.basis)
         original, calls = sender_module._Sender._plan, []
