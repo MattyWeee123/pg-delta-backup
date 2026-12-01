@@ -638,7 +638,7 @@ class StubSessionTests(StubServerTestCase):
     def assert_holds_the_live_copy(self, copy):
         files = sorted(path.relative_to(copy).as_posix() for path in copy.rglob('*') if path.is_file())
         expected = sorted([path for path, rule in TREE.items() if rule is None and not path.startswith('pg_wal/')]
-                          + ['base/5/77777', 'backup_label', 'pg_wal/00000002.history']
+                          + ['base/5/77777', 'backup_label', 'backup_manifest', 'pg_wal/00000002.history']
                           + [f'pg_wal/{name}' for name in SEGMENTS])
         self.assertEqual(files, expected)
         # Read after pg_backup_start returned: the bytes written when it was answered.
@@ -651,6 +651,11 @@ class StubSessionTests(StubServerTestCase):
         self.assertEqual((label['start_lsn'], label['checkpoint_lsn'], label['label']),
                          (live.parse_lsn(START), live.parse_lsn(CHECKPOINT), 'stub'))
         self.assertEqual((copy / CONTROL_FILE).read_bytes(), control_file())
+        manifest = json.loads((copy / 'backup_manifest').read_text())
+        self.assertEqual(manifest['WAL-Ranges'], [{'Timeline': 1, 'Start-LSN': START, 'End-LSN': STOP}])
+        self.assertEqual(sorted(f['Path'] for f in manifest['Files']),
+                         [path for path in files if not path.startswith('pg_wal/') and path != 'backup_manifest'])
+        self.assertTrue(all(f['Size'] == (copy / f['Path']).stat().st_size for f in manifest['Files']))
 
     def assert_live_stats(self, stats):
         self.assertEqual(stats['source_kind'], 'live')
@@ -660,7 +665,7 @@ class StubSessionTests(StubServerTestCase):
                                                      'history_files', 'appended_files', 'read_before_start')},
                          {'start_lsn': START, 'checkpoint_lsn': CHECKPOINT, 'stop_lsn': STOP, 'timeline': 1,
                           'wal_segments': 2, 'wal_bytes': 2 * SEGMENT, 'wal_first': SEGMENTS[0],
-                          'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 4,
+                          'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 5,
                           'read_before_start': False})
         self.assertEqual(info['pg_conn'], 'host=stub user=u password=***')
         self.assertEqual(info['files_sent_whole'], 3)  # the two WAL segments and the history file
@@ -671,7 +676,7 @@ class StubSessionTests(StubServerTestCase):
         self.assertGreater(info['backup_mode_seconds'], 0)
         self.assertTrue(info['slot'].startswith(live.SLOT_PREFIX))
         self.assertEqual(stats['files']['total'], len(TREE) - sum(1 for rule in TREE.values() if rule)
-                         - 1 + 1 + 4)  # less the REDO segment, plus base/5/77777 and the four appended
+                         - 1 + 1 + 5)  # less the REDO segment, plus base/5/77777 and the five appended
         self.assertEqual(self.kinds(), ['settings', 'server', 'create slot', 'start', 'stop', 'drop slot'])
 
     def test_new_copy(self):
@@ -679,7 +684,7 @@ class StubSessionTests(StubServerTestCase):
         self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
         self.assert_holds_the_live_copy(self.root / 'O')
         self.assert_live_stats(outcome.sender)
-        self.assertEqual(outcome.receiver['appended_files'], 4)
+        self.assertEqual(outcome.receiver['appended_files'], 5)
         settle(self)
 
     def test_the_wal_streamed_by_the_receiver_is_not_sent(self):
@@ -701,8 +706,8 @@ class StubSessionTests(StubServerTestCase):
         self.assertTrue(stream.closed)
         self.assertEqual(dropped, [True])
         self.assertEqual(outcome.sender['live']['files_sent_whole'], 1)  # only the history file
-        self.assertEqual(outcome.sender['live']['appended_files'], 2)  # the history file and backup_label
-        self.assertEqual(outcome.receiver['appended_files'], 2)
+        self.assertEqual(outcome.sender['live']['appended_files'], 3)  # the history file, backup_label, the manifest
+        self.assertEqual(outcome.receiver['appended_files'], 3)
         self.assertEqual(outcome.receiver['wal_stream'], {'segments': 1})
         settle(self)
 

@@ -28,7 +28,7 @@ import os
 import threading
 import time
 
-from pgdelta import __version__, datadir, live, matching, native, protocol, subpage, transport, waits
+from pgdelta import __version__, datadir, inplace, live, manifest, matching, native, protocol, subpage, transport, waits
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
@@ -37,7 +37,7 @@ from pgdelta.hashing import (BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS,
                              new_key, offer)
 from pgdelta.identity import check_major
 from pgdelta.inplace import COMMITTED
-from pgdelta.inventory import require_plain, scan
+from pgdelta.inventory import require_plain, scan, FileEntry
 from pgdelta.protocol import ChannelClosed
 from pgdelta.receiver import RECEIPT_SUFFIX
 from pgdelta.tree import (BACKENDS, DEFAULT_BACKEND, DEFAULT_JOBS, HashPool, hash_file, node_count, open_regular,
@@ -792,7 +792,7 @@ class _Sender:
         if self.live is not None:
             # Every listed file has been sent: end backup mode, then send the WAL it needs and its backup_label.
             self._mark('backup_stop')
-            self._end_live(len(inventory.files))
+            self._end_live(len(inventory.files), inventory.files)
         elif self.selection is not None:
             # A server started on the data directory meanwhile: fail before the receiver publishes.
             datadir.check_unchanged(self.source, self.pg_controldata, self.selection)
@@ -817,8 +817,9 @@ class _Sender:
         if self.checksums is not None and self.checksums['failures']:
             # As pg_basebackup: the copy is complete and kept, and the run fails.
             shown = ', '.join(f'{path} block {block}' for path, block in self.checksums['first_failures'])
+            kept = f'B {inplace.COMMITTED}' if self.in_place else 'the copy was published'
             raise VerificationError(f'checksum verification failed for {self.checksums["failures"]} page(s) sent '
-                                    f'(first: {shown}); the copy was completed and kept')
+                                    f'(first: {shown}); {kept} and kept, as pg_basebackup keeps its copy')
         return self.stats('complete', 0, None)
 
     def _start_hashing(self, key):
@@ -905,7 +906,7 @@ class _Sender:
         if self.identity is None:
             self.identity = self.selection.identity
 
-    def _end_live(self, first_index):
+    def _end_live(self, first_index, listed=()):
         """pg_backup_stop, then the WAL segments, history files and backup_label, appended; then drop the slot.
 
         When the receiver streams the WAL (ACCEPT "wal_stream"), the segments are left out: APPEND gives their
@@ -923,6 +924,7 @@ class _Sender:
                 self.reader.pin(entry.path, self.live.backup_label)
             else:
                 self.reader.hold(entry.path, self.live.segment_check(entry.path))
+        entries.append(self._manifest(listed, entries))
         self.appended = entries
         self.file_count += len(entries)
         append = {'files': [[entry.path, entry.size, entry.mode] for entry in entries]}
@@ -933,6 +935,25 @@ class _Sender:
         if not self.wal_streamed:
             self.live.finish()
             self.watch.stop()  # the slot is dropped: waiting on the receiver from here on holds nothing on the source
+
+    def _manifest(self, listed, appended):
+        """backup_manifest, as pg_basebackup --manifest-checksums=NONE writes it (pgdelta.manifest): every file
+        of the copy outside pg_wal, the WAL range it needs. Its entry, pinned for sending."""
+        files, now = [], time.time()
+        for entry in [*listed, *appended]:
+            if entry.path.startswith(f'{live.WAL_DIRECTORY}/'):
+                continue
+            try:
+                mtime = os.stat(self.source / entry.path).st_mtime
+            except OSError:
+                mtime = now  # backup_label, or a file gone since it was read
+            files.append((entry.path, entry.size, mtime))
+        data = manifest.build(self.live.server['version'], self.live.identity['system_identifier'], files,
+                              self.live.timeline, live.format_lsn(self.live.start_lsn),
+                              live.format_lsn(self.live.stop_lsn))
+        self.reader.pin(manifest.NAME, data)
+        label = next(entry for entry in appended if entry.path == live.BACKUP_LABEL)
+        return FileEntry(manifest.NAME, len(data), label.mode)
 
     def _source_file(self, path):
         """The file read for the listed `path` (datadir: an unlogged relation's main fork is its init fork)."""
