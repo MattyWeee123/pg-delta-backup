@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import random
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,14 +23,15 @@ from pgdelta_support import (PAGE, REPO_ROOT, Outcome, channel_pair, python_comm
 
 
 class CorruptingChannel(Channel):
-    """Flips one byte in the first PAGE_DATA payload, after the sender has hashed the file."""
+    """Sends the first PAGE_DATA for a page far past its file's end: the receiver refuses it mid-run (a protocol
+    error, exit 3). It flipped a byte until December 1, 2026; the receiver's own check that caught that was
+    removed then, leaving damage in transit to TCP and on disk to the disks, as pg_basebackup does."""
     corrupted = 0
 
     def send(self, code, *parts):
         if code == protocol.PAGE_DATA and not self.corrupted:
-            data = bytearray(parts[-1])
-            data[len(data) // 2] ^= 0x01
-            parts = parts[:-1] + (bytes(data),)
+            index, first = struct.unpack('>IQ', bytes(parts[0]))
+            parts = (protocol.page_data_head(index, first + (1 << 40)),) + parts[1:]
             self.corrupted += 1
         super().send(code, *parts)
 
@@ -60,7 +62,7 @@ class FailureTestCase(unittest.TestCase):
         outcome = Outcome()
         thread = run_receiver_thread(receive_channel, outcome, self.basis, self.output,
                                      reuse_any_basis=True)
-        hello = {'protocol_version': 1, 'block': PAGE, 'node_blocks': 4,
+        hello = {'protocol_version': protocol.PROTOCOL_VERSION, 'block': PAGE, 'node_blocks': 4,
                  'key': base64.b64encode(bytes(32)).decode(), 'source_identity': None, 'root_mode': 0o700,
                  'directories': [['base', 0o700]], 'files': [['base/f', 10, 0o600]]}
         hello.update(hello_changes or {})
@@ -84,24 +86,17 @@ class FailureTestCase(unittest.TestCase):
 
 
 class CorruptionTests(FailureTestCase):
-    def test_page_corrupted_in_transit_fails_verification(self):
+    def test_a_bad_page_frame_fails_the_transfer(self):
         for assume in (True, False):  # reuse mode and full mode
             with self.subTest(reuse=assume):
+                CorruptingChannel.corrupted = 0
                 outcome = transfer(self.source, self.basis, self.output, sender_class=CorruptingChannel,
                                    reuse_any_basis=assume)
-                self.assertIsInstance(outcome.receiver_error, VerificationError)
+                self.assertIsInstance(outcome.receiver_error, ProtocolError)
                 self.assertIsInstance(outcome.sender_error, PeerError)
-                self.assertEqual(outcome.sender_error.exit_code, 4)
+                self.assertEqual(outcome.sender_error.exit_code, 3)
                 self.assertEqual(outcome.sender_error.pgdelta_stats['status'], 'failed')
                 self.assert_nothing_published()
-
-    def test_wrong_file_digest_fails_verification(self):
-        outcome, replies = self.fake_sender(frames=[
-            (protocol.PAGE_DATA, protocol.page_data_head(0, 0) + b'0123456789'),
-            (protocol.FILE_DONE, protocol.encode_file_done(0, 10, bytes(16)))])
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
-        self.assertEqual(protocol.decode_json(replies[-1][1], 'ERROR')['exit_code'], 4)
-        self.assert_nothing_published()
 
     def test_unreadable_basis_file_fails_the_transfer(self):
         if hasattr(os, 'geteuid') and os.geteuid() == 0:
@@ -160,7 +155,7 @@ class PathSafetyTests(FailureTestCase):
                 self.assert_nothing_published()
 
     def test_malformed_hello_is_rejected(self):
-        for changes in ({'protocol_version': 2}, {'block': 100}, {'node_blocks': 0}, {'key': 'c2hvcnQ='},
+        for changes in ({'protocol_version': 1}, {'block': 100}, {'node_blocks': 0}, {'key': 'c2hvcnQ='},
                         {'extra_field': 1}, {'files': [['base/f', 4, 0o600], ['base/f', 4, 0o600]]}):
             with self.subTest(changes=changes):
                 outcome, replies = self.fake_sender(changes)
@@ -175,7 +170,7 @@ class PathSafetyTests(FailureTestCase):
             [(protocol.PAGE_DATA, protocol.page_data_head(0, 0) + b'x' * 11)],               # longer than file
             [(protocol.PAGE_DATA, protocol.page_data_head(0, 0) + b'x' * 10)] * 2,           # page sent twice
             [(protocol.PAGE_DATA, protocol.page_data_head(1, 0) + b'x')],                    # unknown file
-            [(protocol.FILE_DONE, protocol.encode_file_done(0, 10, bytes(16)))],             # page never sent
+            [(protocol.FILE_DONE, protocol.encode_file_done(0, 10))],             # page never sent
             [(protocol.LEAF_REQUEST, protocol.encode_leaf_request(0, [0]))],                 # no basis file
             [(protocol.COMPLETE, b'{"files":1,"directories":1}')],                           # too early
         ]

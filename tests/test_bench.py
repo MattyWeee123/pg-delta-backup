@@ -110,10 +110,11 @@ class Engine(unittest.TestCase):
         for flag in ('--hash-ahead', '--read-ahead', '--fsync', '--source-kind'):
             self.assertIn(flag, out)
         self.assertEqual(out.count('--jobs'), 1)
-        self.assertNotIn('--verify-scope', out)          # verify-as-written needs --in-place
+        self.assertNotIn('--verify-scope', out)          # removed December 1, 2026
         inplace = engine.local_args('pgdelta-inplace', 'S', 'Bw', 'Bw', 'pc')
         self.assertNotIn('--output', inplace)
-        self.assertEqual(inplace[inplace.index('--verify-scope') + 1], 'as-written')
+        self.assertIn('--in-place', inplace)
+        self.assertNotIn('--verify-scope', inplace)
 
 
 class Cost(unittest.TestCase):

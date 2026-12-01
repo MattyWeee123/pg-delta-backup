@@ -106,7 +106,7 @@ class InPlaceTestCase(unittest.TestCase):
         receipt = json.loads(receipt_path(basis).read_text())
         self.assertEqual((receipt['status'], receipt['in_place'], receipt['mode']),
                          ('committed', True, outcome.sender['mode']))
-        self.assertEqual(receipt['files_digest'], outcome.sender['files_digest'])
+        self.assertEqual(receipt['files'], outcome.sender['files']['total'])
         self.assertEqual(Path(receipt['output']), basis.absolute())
         self.assertIsNotNone(receipt['committed_at'])
         self.assertTrue(outcome.sender['in_place'])
@@ -230,11 +230,12 @@ class FailureTests(InPlaceTestCase):
     def test_a_failure_leaves_b_blocked_and_a_rerun_completes_it(self):
         pg_shapes(self.source, self.basis)
         receipt_path(self.basis).write_text('{"status": "committed"}\n')  # from an earlier refresh
+        CorruptingChannel.corrupted = 0
         outcome = transfer(self.source, self.basis, None, sender_class=CorruptingChannel,
                            receiver_options={'in_place': True})
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
+        self.assertIsInstance(outcome.receiver_error, ProtocolError)
         self.assertIsInstance(outcome.sender_error, PeerError)
-        self.assertEqual(outcome.sender_error.exit_code, 4)
+        self.assertEqual(outcome.sender_error.exit_code, 3)
         self.assertIn('is incomplete and blocked from starting', str(outcome.sender_error))
         self.assertIn('full copy', str(outcome.sender_error))
         self.assert_blocked()
@@ -264,9 +265,10 @@ class FailureTests(InPlaceTestCase):
 
     def test_a_rerun_takes_b_identity_from_the_marker(self):
         pg_shapes(self.source, self.basis)
+        CorruptingChannel.corrupted = 0
         failed = transfer(self.source, self.basis, None, sender_class=CorruptingChannel, reuse_any_basis=False,
                           source_identity=IDENTITY, basis_identity=IDENTITY, receiver_options={'in_place': True})
-        self.assertIsInstance(failed.receiver_error, VerificationError)
+        self.assertIsInstance(failed.receiver_error, ProtocolError)
         self.assert_blocked()
         self.assertEqual(json.loads((self.basis / MARKER).read_text())['basis_identity'], IDENTITY)
         missing = self.root / 'no-such-pg_controldata'  # B has no pg_control to read: never run
@@ -526,7 +528,7 @@ class OrderGuardTests(InPlaceTestCase):
         outcome = Outcome()
         thread = run_receiver_thread(receive_channel, outcome, self.basis, None, reuse_any_basis=True,
                                      in_place=True)
-        hello = {'protocol_version': 1, 'block': PAGE, 'node_blocks': 4,
+        hello = {'protocol_version': protocol.PROTOCOL_VERSION, 'block': PAGE, 'node_blocks': 4,
                  'key': base64.b64encode(KEY).decode(), 'source_identity': None, 'root_mode': 0o700,
                  'directories': [['base', 0o700], ['global', 0o700]],
                  'files': [['base/f', 8 * PAGE, 0o600], [CONTROL_FILE, PAGE, 0o600]]}
@@ -565,7 +567,7 @@ class OrderGuardTests(InPlaceTestCase):
 
         def script(channel, receive):
             channel.send(protocol.PAGE_DATA, protocol.page_data_head(0, 0), bytes(PAGE))
-            channel.send(protocol.FILE_DONE, protocol.encode_file_done(0, 8 * PAGE, bytes(16)))
+            channel.send(protocol.FILE_DONE, protocol.encode_file_done(0, 8 * PAGE))
 
         with mock.patch.object(receiver_module, 'hash_file', slow_hash_file):
             try:
@@ -603,100 +605,6 @@ class OrderGuardTests(InPlaceTestCase):
         settle(self)
 
 
-class VerifyScopeTests(InPlaceTestCase):
-    """--verify-scope written: each file verified from B's digests and the pages this run wrote, not a re-read."""
-
-    def options(self, config=None, **extra):
-        options = in_place(config) if config else {'receiver_options': {'in_place': True}}
-        options['receiver_options'] = dict(options['receiver_options'], verify_scope='written', **extra)
-        return options
-
-    def test_every_shape_and_engine_is_refreshed_and_verified(self):
-        for name, config in CONFIGS.items():
-            with self.subTest(config=name):
-                shutil.rmtree(self.root / 'S', ignore_errors=True)
-                shutil.rmtree(self.root / 'B', ignore_errors=True)
-                pg_shapes(self.source, self.basis)
-                outcome = transfer(self.source, self.basis, None, **self.options(config))
-                self.assert_refreshed(outcome)
-                self.assertEqual(outcome.receiver['verify_scope'], 'written')
-                counts = outcome.receiver['verify_written']
-                self.assertGreater(counts['nodes_kept'], 0)  # base/5/multi's nodes are unchanged
-                self.assertGreater(counts['nodes_composed'], 0)  # one written page in a 4-page node
-                self.assertGreater(counts['nodes_reread'], 0)  # more than one, or a new or grown file's
-                self.assertLessEqual(counts['pages_reread'], outcome.sender['pages']['sent'])
-                self.assertEqual(outcome.receiver['files_verified'], outcome.receiver['files'])
-                settle(self)
-
-    def test_both_scopes_give_the_same_copy(self):
-        pg_shapes(self.source, self.basis)
-        shutil.copytree(self.basis, self.root / 'B2', symlinks=True)
-        written = transfer(self.source, self.basis, None, **self.options())
-        full = transfer(self.source, self.root / 'B2', None, receiver_options={'in_place': True})
-        self.assert_refreshed(written)
-        self.assert_refreshed(full, self.root / 'B2')
-        self.assertEqual(snapshot(self.basis), snapshot(self.root / 'B2'))  # files_digest is per session key
-        self.assertNotIn('verify_scope', full.receiver)  # the default leaves the statistics as they were
-        settle(self)
-
-    def test_a_page_written_at_the_wrong_offset_fails_the_verification(self):
-        # The page meant for one place lands one page further on: the page it was meant for keeps B's bytes.
-        pg_shapes(self.source, self.basis)
-        original, calls = receiver_module._write_all, []
-
-        def misplaced(fd, data, offset):
-            calls.append(offset)
-            return original(fd, data, offset + PAGE if len(calls) == 1 else offset)
-
-        with mock.patch.object(receiver_module, '_write_all', misplaced):
-            outcome = transfer(self.source, self.basis, None, **self.options())
-        self.assertIsInstance(outcome.receiver_error, VerificationError)
-        self.assertIn('does not match the source digest', str(outcome.receiver_error))
-        self.assertTrue(os.path.lexists(self.basis / MARKER))  # still blocked
-        settle(self)
-
-    def test_a_file_whose_length_ends_wrong_fails_the_verification(self):
-        pg_shapes(self.source, self.basis)
-        original = receiver_module._Receiver._verify_written
-
-        def truncate_first(self_, index, entry, size, digest, *rest):
-            if size > PAGE:
-                os.truncate(self_._output_path(entry.path), size - 1)
-            return original(self_, index, entry, size, digest, *rest)
-
-        with mock.patch.object(receiver_module._Receiver, '_verify_written', truncate_first):
-            outcome = transfer(self.source, self.basis, None, **self.options())
-        self.assertIsInstance(outcome.receiver_error, (VerificationError, TransferError))
-        self.assertTrue(os.path.lexists(self.basis / MARKER))
-        settle(self)
-
-    def test_the_misplaced_write_switch_is_caught_by_either_scope(self):
-        # EXP-32's negative control: PGDELTA_TEST_MISPLACE_WRITE=1 writes one page run a page away.
-        for scope in ('written', 'all'):
-            with self.subTest(scope=scope):
-                shutil.rmtree(self.root / 'S', ignore_errors=True)
-                shutil.rmtree(self.root / 'B', ignore_errors=True)
-                pg_shapes(self.source, self.basis)
-                with mock.patch.dict(os.environ, {receiver_module.MISPLACE_ENV: '1'}):
-                    outcome = transfer(self.source, self.basis, None,
-                                       receiver_options={'in_place': True, 'verify_scope': scope})
-                self.assertIsInstance(outcome.receiver_error, VerificationError)
-                self.assertTrue(os.path.lexists(self.basis / MARKER))
-                self.assertFalse(os.path.lexists(self.basis / CONTROL_FILE))  # blocked from starting
-                rerun = transfer(self.source, self.basis, None, **self.options())
-                self.assert_refreshed(rerun)
-                settle(self)
-
-    def test_written_scope_needs_in_place(self):
-        pg_shapes(self.source, self.basis)
-        before = snapshot(self.basis)
-        outcome = transfer(self.source, self.basis, self.root / 'O', receiver_options={'verify_scope': 'written'})
-        self.assertIsInstance(outcome.receiver_error, InvalidInput)
-        self.assertIn('--verify-scope written needs --in-place', str(outcome.receiver_error))
-        self.assertEqual(snapshot(self.basis), before)
-        settle(self)
-
-
 class CliTests(InPlaceTestCase):
     def test_local_in_place_refreshes_b_and_says_so(self):
         pg_shapes(self.source, self.basis)
@@ -713,18 +621,6 @@ class CliTests(InPlaceTestCase):
         self.assertEqual(stats['receiver']['fsync'], 'worker')
         self.assertEqual(stats['switches']['receiver']['rebuild'], 'in-place')
         self.assertEqual(json.loads(receipt_path(self.basis).read_text())['status'], 'committed')
-        # EXP-35's registered consequence: in place, the command line verifies only what the run wrote.
-        self.assertEqual(stats['receiver']['verify_scope'], 'written')
-
-    def test_the_command_lines_verify_scope_is_written_in_place_and_all_otherwise(self):
-        for in_place, expected in ((True, 'written'), (False, 'all')):
-            with self.subTest(in_place=in_place):
-                args = cli.build_parser().parse_args(
-                    ['local', '--source', 'S', '--basis', 'B', *(['--in-place'] if in_place else ['--output', 'O'])])
-                self.assertEqual(cli._verify_scope(args), expected)
-        args = cli.build_parser().parse_args(['local', '--source', 'S', '--basis', 'B', '--in-place',
-                                              '--verify-scope', 'all'])
-        self.assertEqual(cli._verify_scope(args), 'all')
 
     def test_tcp_receive_in_place(self):
         pg_shapes(self.source, self.basis)
@@ -815,10 +711,9 @@ class CliTests(InPlaceTestCase):
             original = protocol.Channel.send
             corrupted = []
             def send(self, code, *parts):
-                if code == protocol.PAGE_DATA and not corrupted:
-                    data = bytearray(parts[-1])
-                    data[0] ^= 1
-                    parts = parts[:-1] + (bytes(data),)
+                if code == protocol.PAGE_DATA and not corrupted:  # a page far past its file's end
+                    index, first = protocol._INDEX_U64.unpack(bytes(parts[0]))
+                    parts = (protocol.page_data_head(index, first + (1 << 40)),) + parts[1:]
                     corrupted.append(1)
                 original(self, code, *parts)
             protocol.Channel.send = send
@@ -827,7 +722,7 @@ class CliTests(InPlaceTestCase):
         result = subprocess.run([sys.executable, '-c', script, 'local', '--source', str(self.source),
                                  '--basis', str(self.basis), '--in-place', '--reuse-any-basis'],
                                 cwd=REPO_ROOT, env=subprocess_env(), capture_output=True, text=True, timeout=120)
-        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn('is incomplete and blocked from starting', result.stderr)
         self.assert_blocked()
         rerun = run('local', '--source', self.source, '--basis', self.basis, '--in-place', '--reuse-any-basis')

@@ -350,17 +350,6 @@ class ReaderTests(unittest.TestCase):
             tree = self.reader(pool).hash(FileEntry('f', len(data), 0o600))
         self.assertEqual(tree.digest, self.digest_of(data[:5 * PAGE] + bytes(35 * PAGE)))
 
-    def test_the_composite_digest_is_that_of_the_pages_as_sent(self):
-        old = os.urandom(13 * PAGE + 5)
-        write_tree(self.root, {'f': old})
-        tree = self.reader().hash(FileEntry('f', len(old), 0o600))
-        new = bytearray(old)
-        new[2 * PAGE:3 * PAGE] = os.urandom(PAGE)  # changed after hashing, and sent
-        new[12 * PAGE:] = os.urandom(PAGE + 5)  # and the last two, the short last page too
-        sent = {page: self.hasher.leaf(bytes(new[page * PAGE:(page + 1) * PAGE])) for page in (2, 12, 13)}
-        self.assertEqual(live.composite_digest(tree, self.hasher, sent), self.digest_of(bytes(new)))
-        self.assertEqual(live.composite_digest(tree, self.hasher, {}), tree.digest)
-
     def test_wal_is_read_strictly(self):
         write_tree(self.root, {'pg_wal/seg': wal_segment(16)})
         entry = FileEntry('pg_wal/seg', SEGMENT, 0o600)
@@ -402,7 +391,7 @@ class AppendTests(unittest.TestCase):
         thread = run_receiver_thread(receive_channel, outcome, self.basis, None if in_place else self.output,
                                      reuse_any_basis=True, in_place=in_place)
         files = [['PG_VERSION', 3, 0o600]] + ([[CONTROL_FILE, PAGE, 0o600]] if in_place else [])
-        hello = {'protocol_version': 1, 'block': PAGE, 'node_blocks': 4, 'key': base64.b64encode(KEY).decode(),
+        hello = {'protocol_version': protocol.PROTOCOL_VERSION, 'block': PAGE, 'node_blocks': 4, 'key': base64.b64encode(KEY).decode(),
                  'source_identity': None, 'root_mode': 0o700,
                  'directories': [['global', 0o700], ['pg_wal', 0o700]], 'files': files}
         if appends is not None:
@@ -410,8 +399,7 @@ class AppendTests(unittest.TestCase):
 
         def send_file(index, data):
             send_channel.send(protocol.PAGE_DATA, protocol.page_data_head(index, 0), data)
-            digest = hash_stream(io.BytesIO(data), self.hasher, PAGE, 4).digest
-            send_channel.send(protocol.FILE_DONE, protocol.encode_file_done(index, len(data), digest))
+            send_channel.send(protocol.FILE_DONE, protocol.encode_file_done(index, len(data)))
 
         try:
             send_channel.send_json(protocol.HELLO, hello)
@@ -652,8 +640,7 @@ class StubSessionTests(StubServerTestCase):
                           'wal_last': SEGMENTS[1], 'history_files': 1, 'appended_files': 4,
                           'read_before_start': False})
         self.assertEqual(info['pg_conn'], 'host=stub user=u password=***')
-        self.assertEqual(info['files_hashed_once'], 3)  # the two WAL segments and the history file
-        self.assertEqual(info['pages_changed_after_hash'], 0)
+        self.assertEqual(info['files_sent_whole'], 3)  # the two WAL segments and the history file
         self.assertEqual(info['cleanup'], 'finished: slot dropped, session closed')
         self.assertLessEqual(info['start_requested_utc'], info['started_utc'])
         self.assertLessEqual(info['started_utc'], info['stop_requested_utc'])

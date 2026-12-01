@@ -43,15 +43,13 @@ Files that change while they are read (Reader):
   removed) are read as zeros. pg_basebackup does the same: every such
   change was logged after the backup started and is replayed.
 - A page may change between being hashed (to compare it with B) and being
-  sent, so each page is hashed again as it is sent, and the file digest
-  sent in FILE_DONE is that of exactly what the copy is made of: the pages
-  sent, as sent, and the pages left from B, as hashed. The receiver
-  verifies every output file against it, as for any source.
+  sent. It is sent as read then and not hashed again: like every page
+  changed after the backup started, WAL replay repairs it (owner decision,
+  December 1, 2026).
 - The WAL segments, history files and backup_label must not change: a
   change of size or of file (inode) fails the run. A WAL or history file
-  with no basis is read and hashed once, as it is sent (pgdelta.sender
-  ._Unhashed); one with a basis is hashed to plan it, and then a page whose
-  bytes differ, when it is sent, from what was hashed fails the run. Each
+  with no basis is sent whole without being hashed (pgdelta.sender
+  ._Unhashed); one with a basis is hashed to plan it like a data file. Each
   segment's first page header must give its own address, the system
   identifier and the segment size, and the last segment's page holding
   the stop LSN must be on disk with its own address. (pg_backup_stop
@@ -761,17 +759,6 @@ def _pread_upto(fd, length, offset):
     return b''.join(parts)
 
 
-def composite_digest(tree, hasher, sent):
-    """The file digest of `tree` with the leaves in `sent` ({page: leaf digest of the bytes sent}) replaced."""
-    nodes = bytearray(tree.node_blob)
-    for node in sorted({page // tree.node_blocks for page in sent}):
-        first = node * tree.node_blocks
-        leaves = b''.join(sent.get(page) or tree.leaf(page)
-                          for page in range(first, min(first + tree.node_blocks, tree.page_count)))
-        nodes[node * DIGEST_SIZE:(node + 1) * DIGEST_SIZE] = hasher.node(leaves)
-    return hasher.file(tree.size, bytes(nodes))
-
-
 class _Handle:
     """One file open for sending its pages: read(offset, length) gives the bytes sent."""
 
@@ -817,8 +804,8 @@ class Reader:
         self.pinned = {}  # path: the bytes sent
         self.strict = {}  # path: a check of its open file, or None
         self.identities = {}  # strict path: (st_dev, st_ino) when hashed
-        self.counts = dict.fromkeys(('files_vanished', 'files_shrunk', 'files_grew', 'pages_changed_after_hash',
-                                     'control_file_reads', 'files_hashed_once'), 0)
+        self.counts = dict.fromkeys(('files_vanished', 'files_shrunk', 'files_grew', 'control_file_reads',
+                                     'files_sent_whole'), 0)
 
     def pin(self, path, data):
         self.pinned[path] = bytes(data)

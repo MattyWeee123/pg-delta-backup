@@ -227,20 +227,6 @@ def _rebuild_options(parser):
                         help='how O is built from B: copy-patch copies B in large pieces and writes the '
                              'received pages over it; gap-fill copies each run of unreceived pages on its '
                              'own (EXP-05) (default: %(default)s)')
-    parser.add_argument('--verify', choices=receiver.VERIFY_MODES, default=receiver.DEFAULT_VERIFY,
-                        help='when O is re-hashed against the source digests: pipelined verifies each '
-                             'finished file on the worker processes while the next one is written, '
-                             'sequential right after writing it. Either way every file is verified '
-                             'before O is published; with --jobs 1 it is always sequential '
-                             '(default: %(default)s)')
-    parser.add_argument('--verify-scope', choices=('auto', *receiver.VERIFY_SCOPES), default='auto',
-                        help='what is re-read to verify each file: all of it, or (in place) only the pages this run '
-                             'wrote, every other part checked by the digests of B computed before anything was '
-                             'written. auto is written with --in-place and all otherwise: written removes the second '
-                             'pass over B, and was shown correct in 3,000 randomized trials (EXP-32, EXP-33, EXP-35). '
-                             'as-written (in place; EXP-91) reads each run back right after writing it, while it is '
-                             'still in memory, and composes every node from those pages and B\'s digests '
-                             '(default: %(default)s)')
     # T3 arm (b): where the output files are fsynced.
     parser.add_argument('--fsync', choices=flush.FSYNC_CHOICES, default=flush.DEFAULT_FSYNC,
                         help='where each finished output file is fsynced: main, in the main loop before the '
@@ -259,7 +245,7 @@ def _target_options(parser):
     target.add_argument('--in-place', action='store_true',
                         help='refresh B itself instead of building O. B is blocked from starting first '
                              '(a marker file, and global/pg_control renamed), patched with the changed '
-                             'pages, verified, and unblocked only when every file matches: a failed run '
+                             'pages, and unblocked only when every file is written: a failed run '
                              'leaves B unstartable until a rerun completes or B is replaced by a full copy. '
                              'B must be a PostgreSQL copy that the identity gate reuses (same cluster, or '
                              '--reuse-any-basis), with no hard-linked files. --rebuild has no effect')
@@ -395,8 +381,8 @@ def _reuse_any_basis_option(parser):
                         action='store_true',
                         help='compare with B and reuse its equal pages whatever the identities say '
                              '(another cluster or major version, or no --pg-controldata). This is safe: '
-                             'every output file, reused pages included, is verified against the source '
-                             'digest, so a poor basis only costs digest traffic. By default reuse '
+                             'a page of B is reused only when its keyed digest equals the source page\'s, '
+                             'so a poor basis only costs digest traffic. By default reuse '
                              'needs matching identities. --assume-same-cluster is the older name')
 
 
@@ -412,7 +398,7 @@ def build_parser():
         prog='python -m pgdelta',
         description='Refresh an older copy B of a PostgreSQL backup to match a new backup S, '
                     'sending only pages whose keyed hash differs. Output O is published only '
-                    'after every file is verified.')
+                    'after every file is written.')
     commands = parser.add_subparsers(dest='command', required=True)
 
     receive = commands.add_parser('receive', help='destination side: rebuild O from B and received pages')
@@ -425,7 +411,7 @@ def build_parser():
                          help='read the basis identity with this binary (see --basis-pg-controldata)')
     _basis_controldata_option(receive)
     _reuse_any_basis_option(receive)
-    _jobs_option(receive, 'B and verify O')
+    _jobs_option(receive, 'B')
     _rebuild_options(receive)
     _prefetch_options(receive)
     _tls_options(receive, 'the sender')
@@ -491,13 +477,13 @@ def cmd_receive(args):
             log(f'error: {inplace.incomplete_note(args.basis)}')
         raise
     if args.in_place:
-        log(f'committed {args.basis} in place ({stats["mode"]} mode): {stats["files_verified"]} files verified, '
+        log(f'committed {args.basis} in place ({stats["mode"]} mode): {stats["files_written"]} files written, '
             f'{stats["pages_received"]} pages received, {stats["pages_copied"]} pages already in place')
     else:
-        log(f'published {args.output} ({stats["mode"]} mode): {stats["files_verified"]} files verified, '
+        log(f'published {args.output} ({stats["mode"]} mode): {stats["files_written"]} files written, '
             f'{stats["pages_received"]} pages received, {stats["pages_copied"]} pages reused from the basis')
     if not stats['acknowledged']:
-        # Exit 0 anyway: O is complete, verified, published and durably recorded in its receipt.
+        # Exit 0 anyway: O is complete, published and durably recorded in its receipt.
         log(f'warning: {stats["output"]} {"committed" if args.in_place else "published"} but acknowledgement '
             f'failed ({stats["acknowledgement_error"]}): the sender was not told and will report a failure; '
             f'the receipt {stats["receipt"]} records the {"commit" if args.in_place else "publication"}')
@@ -557,14 +543,7 @@ def _receive(args):
 
 def _receiver_engine(args):
     return {'jobs': args.jobs, 'hash_backend': args.hash_backend, 'rebuild': args.rebuild,
-            'verify': args.verify, 'fsync': args.fsync, 'verify_scope': _verify_scope(args)}
-
-
-def _verify_scope(args):
-    """--verify-scope auto: written in place (EXP-35's registered consequence), all for a new copy O."""
-    if args.verify_scope != 'auto':
-        return args.verify_scope
-    return 'written' if getattr(args, 'in_place', False) else 'all'
+            'fsync': args.fsync}
 
 
 def _basis_controldata(args):

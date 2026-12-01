@@ -76,8 +76,7 @@ class TransferTestCase(unittest.TestCase):
         self.assertEqual(receiver['pages_copied'], stats['pages']['reused'])
         files = stats['files']
         self.assertEqual(files['unchanged'] + files['changed'] + files['new'], files['total'])
-        self.assertEqual(receiver['files_verified'], files['total'])
-        self.assertIsNotNone(stats['timings_seconds']['verify'])
+        self.assertEqual(receiver['files_written'], files['total'])
 
 
 class ShapeTests(TransferTestCase):
@@ -265,7 +264,7 @@ class ModeTests(TransferTestCase):
         self.assertIn('system identifier differs', stats['gate_reason'])
         self.assertIn('--reuse-any-basis', stats['gate_reason'])
         self.assertEqual(stats['pages']['sent'], 2)
-        self.assertEqual(stats['receiver']['files_verified'], 2)
+        self.assertEqual(stats['receiver']['files_written'], 2)
 
     def test_high_churn_fraction_sends_mismatched_nodes_without_leaf_digests(self):
         stats = self.run_transfer(high_churn_node_fraction=0.0)

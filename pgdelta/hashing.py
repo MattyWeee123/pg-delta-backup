@@ -24,7 +24,6 @@ KEY_SIZE = 32
 LEAF_PERSON = b'pgdelta-leaf'
 NODE_PERSON = b'pgdelta-node'
 FILE_PERSON = b'pgdelta-file'
-FILES_PERSON = b'pgdelta-files'
 # --subpage (pgdelta.subpage): a page's 512-byte blocks, each with an 8-byte keyed digest, always BLAKE2b (faster
 # than BLAKE3 at this size through Python, EXP-55). A wrong match only costs a failed verification, never a
 # wrong copy: the page and file digests still have to match S's.
@@ -137,24 +136,3 @@ def node_digest(leaf_digests, key):
 def file_digest(size, node_digests, key):
     return Hasher(key).file(size, node_digests)
 
-
-class FilesDigest:
-    """Combined digest of a whole inventory, for matching a sender's statistics to a receipt.
-
-    Unkeyed BLAKE2b-256 over, for every file in inventory order: the path's
-    UTF-8 length (4 bytes, big-endian) and bytes, the size (8 bytes) and the
-    16-byte keyed file digest. The session key is not kept, so the value
-    names one run's verified content; it cannot be recomputed from O later.
-    """
-
-    def __init__(self):
-        self._state = hashlib.blake2b(digest_size=32, person=FILES_PERSON)
-        self.count = 0
-
-    def add(self, path, size, digest):
-        encoded = path.encode('utf-8', 'surrogatepass')
-        self._state.update(len(encoded).to_bytes(4, 'big') + encoded + size.to_bytes(8, 'big') + digest)
-        self.count += 1
-
-    def hexdigest(self):
-        return self._state.hexdigest()

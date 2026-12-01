@@ -39,7 +39,7 @@ EFFECTIVE = {'writeback': EXPECTED_WRITEBACK,
 
 def options(fsync, jobs=1, rebuild='copy-patch', verify='pipelined', in_place=False):
     return {'jobs': jobs, 'receiver_jobs': jobs,
-            'receiver_options': {'fsync': fsync, 'rebuild': rebuild, 'verify': verify, 'in_place': in_place}}
+            'receiver_options': {'fsync': fsync, 'rebuild': rebuild, 'in_place': in_place}}
 
 
 def flip_every(blob, step):

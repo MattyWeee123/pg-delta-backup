@@ -33,7 +33,7 @@ from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
                             ProtocolError, TransferError, VerificationError)
-from pgdelta.hashing import (BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS, SUB_BLOCK, FilesDigest, Hasher,
+from pgdelta.hashing import (BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS, SUB_BLOCK, Hasher,
                              new_key, offer)
 from pgdelta.identity import check_major
 from pgdelta.inplace import COMMITTED
@@ -287,24 +287,19 @@ class _Job:
     basis_size: object = None
     plan: matching.NodePlan = field(default_factory=matching.NodePlan)
     entry: object = None
-    # Live: the digest of what the copy is made of, the pages sent as sent (pgdelta.live.composite_digest).
-    digest: object = None
 
 
 class _Unhashed:
-    """The stand-in tree of a live source's WAL or history file with no basis: hashed once, as it is sent.
+    """The stand-in tree of a live source's WAL or history file with no basis: sent whole, never hashed.
 
-    Such a file is sent whole, so hashing it to plan its pages (and again as it is sent, to compare) did the
-    work twice; its digest is made of the leaves hashed as it is sent (pgdelta.live.composite_digest, every page
-    replaced). It is vetted before it is read as a planned one is (pgdelta.live.Reader.vet), and after it is sent it
-    must still be the same file at the same size (Reader.check_same)."""
+    It is vetted before it is read as a planned one is (pgdelta.live.Reader.vet), and after it is sent it must
+    still be the same file at the same size (Reader.check_same)."""
 
     def __init__(self, size, block, node_blocks):
         self.size, self.block, self.node_blocks = size, block, node_blocks
         self.page_count = -(-size // block)
         self.node_count = node_count(size, block, node_blocks)
         self.node_blob = bytes(self.node_count * DIGEST_SIZE)
-        self.digest = None
 
     def leaf(self, page):
         return None
@@ -314,16 +309,10 @@ class _ReadAhead:
     """--read-ahead (with --hash-ahead): the runs a file sends, read on `threads` threads in sending order, up to
     READ_AHEAD_BYTES ahead of the sending thread, so that the source's reads overlap the sending and the receiver's
     writes instead of alternating with them (EXP-64b, EXP-91). `runs` lists (file index, entry, first page, page
-    count, bytes) in the order they are sent.
+    count, bytes) in the order they are sent."""
 
-    With a `hasher` (a live source), each thread also hashes the run it read, page by page, and next() gives
-    (bytes, [leaf digest per page]): the sending thread compares them with the planned leaves instead of hashing
-    every page it sends itself, which held a live copy to one core's hashing (the 500 GB run of November 30: 68% of
-    the sending thread's samples in Hasher.leaf)."""
-
-    def __init__(self, reader, runs, threads, window, block, hasher=None):
+    def __init__(self, reader, runs, threads, window, block):
         self.reader, self.runs, self.block, self.window = reader, iter(runs), block, window
-        self.hasher = hasher
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix='pgdelta-read')
         self.pending, self.handles, self.inflight, self.exhausted = deque(), {}, 0, False
         self.wait_seconds, self.reads = 0.0, 0
@@ -348,14 +337,10 @@ class _ReadAhead:
             self.inflight += length
 
     def _read(self, handle, first, length):
-        data = handle.read(first * self.block, length)
-        if self.hasher is None:
-            return data
-        view, block, leaf = memoryview(data), self.block, self.hasher.leaf
-        return data, [leaf(view[at:at + block]) for at in range(0, len(data), block)]
+        return handle.read(first * self.block, length)
 
     def next(self, index, first):
-        """The next run's bytes (with a hasher: and their leaf digests); it must be file `index`'s run starting at
+        """The next run's bytes; it must be file `index`'s run starting at
         page `first`."""
         if not self.pending:
             raise TransferError('read-ahead ran out of runs')
@@ -576,7 +561,6 @@ class _Sender:
         self.nodes = dict.fromkeys(('total', 'matched', 'descended', 'sent_whole'), 0)
         self.high_churn_files = 0
         self.file_count = None
-        self.files_digest = FilesDigest()
         self.hash_source = 0.0
         self.bytes_done = 0           # bytes of S's files finished: --events' bytes_read
         self.events_path = None       # --events: progress for python -m viz, from a thread of its own
@@ -793,8 +777,7 @@ class _Sender:
         except ChannelClosed as exc:
             raise ChannelClosed(f'{exc}. Every file was sent, so the receiver may have published the output '
                                 f'anyway: check its log and the receipt beside the output '
-                                f'(<output>{RECEIPT_SUFFIX}), whose files_digest should equal this run\'s '
-                                f'statistics') from exc
+                                f'(<output>{RECEIPT_SUFFIX})') from exc
         self.protocol_seconds = time.perf_counter() - self.protocol_started
         self.inbox.join(JOIN_SECONDS)
         if final.get('published') is not True:
@@ -977,7 +960,7 @@ class _Sender:
             runs = [(job.index, job.entry, first, count, min(count * self.block, tree.size - first * self.block))
                     for first, count in matching.runs(pages, self.max_run)]
             ahead = _ReadAhead(self.reader or _FileReader(self._source_file), runs, self.read_ahead,
-                               READ_AHEAD_BYTES, self.block, hasher=self.hasher if self.reader is not None else None)
+                               READ_AHEAD_BYTES, self.block)
         self.ahead_now = ahead
         try:
             if self.reader is not None:
@@ -990,9 +973,7 @@ class _Sender:
                 ahead.close()
                 self.hash_ahead_counts['read_ahead_reads'] += ahead.reads
                 self.hash_ahead_counts['read_ahead_wait_seconds'] += ahead.wait_seconds
-        digest = job.digest or tree.digest
-        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size, digest))
-        self.files_digest.add(job.path, tree.size, digest)
+        self._send(protocol.FILE_DONE, protocol.encode_file_done(job.index, tree.size))
         self._count(job, len(pages), sent_bytes)
 
     def _block_digests(self, job, node, basis_pages):
@@ -1042,17 +1023,13 @@ class _Sender:
         return sent
 
     def _send_live_pages(self, job, pages, old=None, ahead=None):
-        """Live: send the pages as read now, each hashed again, and keep the digest of what was sent in job.digest.
-
-        A page may have changed since the file was hashed; the copy is made of
-        these bytes, so FILE_DONE carries the digest of the file with them in
-        place (pgdelta.live.composite_digest), and the receiver verifies that.
-        A file held strictly (the WAL and history files) must not change at
-        all: a page of it that differs fails the run.
+        """Live: send the pages as read now. A page may have changed since the file was hashed; the copy is made
+        of these bytes, and WAL replay repairs any page changed after the backup started. Nothing is re-hashed
+        (owner decision, December 1, 2026). A WAL or history file sent whole must still be the same file at the
+        same size afterwards (Reader.check_same).
         """
-        sent, changed, tree, block = 0, {}, job.tree, self.block
+        sent, tree, block = 0, job.tree, self.block
         once = isinstance(tree, _Unhashed)
-        strict = job.path in self.reader.strict and not once
         try:
             handle = self.reader.open(job.entry)
         except OSError as exc:
@@ -1062,20 +1039,9 @@ class _Sender:
                 offset = first * block
                 length = min(count * block, tree.size - offset)
                 try:
-                    if ahead is None:
-                        data = handle.read(offset, length)
-                        view = memoryview(data)
-                        leaves = [self.hasher.leaf(view[at:at + block]) for at in range(0, len(data), block)]
-                    else:
-                        data, leaves = ahead.next(job.index, first)
+                    data = handle.read(offset, length) if ahead is None else ahead.next(job.index, first)
                 except OSError as exc:
                     raise TransferError(f'cannot read source file {job.path}: {exc}') from exc
-                for page, leaf in zip(range(first, first + count), leaves):
-                    if leaf != tree.leaf(page):
-                        if strict:
-                            raise VerificationError(f'{job.path} changed after it was hashed (page {page}): WAL '
-                                                    f'must not change once pg_backup_stop has returned')
-                        changed[page] = leaf
                 self.inbox.check()
                 self._send_requests()
                 self._send_run(job.index, first, data, old)
@@ -1085,11 +1051,7 @@ class _Sender:
             handle.close()
         if once:
             self.reader.check_same(job.entry)
-            self.reader.counts['files_hashed_once'] += 1
-            job.digest = live.composite_digest(tree, self.hasher, changed)
-        elif changed:
-            self.reader.counts['pages_changed_after_hash'] += len(changed)
-            job.digest = live.composite_digest(tree, self.hasher, changed)
+            self.reader.counts['files_sent_whole'] += 1
         return sent
 
     def _send_run(self, index, first, data, old=None):
@@ -1280,8 +1242,6 @@ class _Sender:
             # of which: fsync of O's files. With --fsync worker it runs on a background thread alongside
             # rebuild instead (and may exceed it); rebuild then holds the receiver's fsync_wait_seconds.
             'fsync': receiver.get('fsync_seconds'),
-            'verify': receiver.get('verify_seconds'),  # re-hashing O (overlaps writing it when pipelined)
-            'verify_wait': receiver.get('verify_wait_seconds'),  # of which the receiver's main loop waited
             'pool_start': self.pool_start_seconds,
             # until the first, and until every one, of the workers had started (null until then)
             'pool_first_ready': None if self.pool is None else self.pool.first_ready_seconds,
@@ -1329,9 +1289,6 @@ class _Sender:
             'in_place': self.in_place,
             'files': dict(self.files),
             'directories': self.directory_count,
-            'files_digest': (self.files_digest.hexdigest()
-                             if self.file_count is not None and self.files_digest.count == self.file_count
-                             else None),
             'pages': dict(self.pages),
             'nodes': dict(self.nodes),
             'high_churn_files': self.high_churn_files,

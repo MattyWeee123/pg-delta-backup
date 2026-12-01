@@ -580,7 +580,7 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
     basis_control = f'{PG17}/pg_controldata'
     receive = [f'--basis {target if inplace else B}', '' if inplace else f'--output {target}',
                f'--listen 0.0.0.0:{engine.PORT}', f'--basis-pg-controldata {basis_control}', f'--jobs {h["pgdelta_jobs"]}',
-               '--fsync worker', '--prefetch-basis off'] + (['--in-place', '--verify-scope as-written'] if inplace else []) \
+               '--fsync worker', '--prefetch-basis off'] + (['--in-place'] if inplace else []) \
         + (['--reuse-any-basis'] if upgrade else [])
     receiver = dst.popen(f"cd ~/pgd && {mon.pyspy('dest', lane_id)}python3 -m pgdelta receive {' '.join(receive)} "
                          f"{mon.receiver_events(lane_id)}", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

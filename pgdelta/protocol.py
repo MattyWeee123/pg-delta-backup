@@ -15,7 +15,8 @@ import time
 from pgdelta.errors import ProtocolError, TransferError
 from pgdelta.hashing import DIGEST_SIZE
 
-PROTOCOL_VERSION = 1
+# 2 (December 1, 2026): FILE_DONE carries no file digest; the receiver no longer verifies what it wrote.
+PROTOCOL_VERSION = 2
 HEADER = struct.Struct('>IB')
 MAX_FRAME = 64 << 20
 
@@ -55,7 +56,7 @@ CATEGORIES = ('control', 'node_digests', 'leaf_digests', 'page_data')
 _INDEX = struct.Struct('>I')
 _INDEX_U64 = struct.Struct('>IQ')
 _NODE_HEAD = struct.Struct('>II')
-_FILE_DONE = struct.Struct(f'>IQ{DIGEST_SIZE}s')
+_FILE_DONE = struct.Struct('>IQ')
 PAGE_HEAD_SIZE = _INDEX_U64.size
 
 
@@ -305,8 +306,8 @@ def decode_page_data(payload):
     return index, first_page, memoryview(payload)[PAGE_HEAD_SIZE:]
 
 
-def encode_file_done(index, size, digest):
-    return _FILE_DONE.pack(index, size, digest)
+def encode_file_done(index, size):
+    return _FILE_DONE.pack(index, size)
 
 
 def decode_file_done(payload):

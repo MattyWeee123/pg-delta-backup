@@ -84,7 +84,7 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(protocol.decode_leaf_request(protocol.encode_leaf_request(5, [0, 2, 9])), (5, [0, 2, 9]))
         entries = [(0, b'a' * 32), (4, b'b' * 16)]
         self.assertEqual(protocol.decode_leaf_digests(protocol.encode_leaf_digests(2, entries)), (2, entries))
-        self.assertEqual(protocol.decode_file_done(protocol.encode_file_done(1, 99, b'd' * 16)), (1, 99, b'd' * 16))
+        self.assertEqual(protocol.decode_file_done(protocol.encode_file_done(1, 99)), (1, 99))
 
     def test_malformed_binary_messages_are_rejected(self):
         cases = [
