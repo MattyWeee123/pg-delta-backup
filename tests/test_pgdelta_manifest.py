@@ -68,7 +68,10 @@ class VerifyBackupTests(unittest.TestCase):
             (copy / 'backup_manifest').write_bytes(ours)
             result = subprocess.run(['pg_verifybackup', str(copy)], capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            os.unlink(copy / 'PG_VERSION')
+            # Negative control: a file whose size no longer matches the manifest. (Deleting PG_VERSION instead
+            # makes PostgreSQL 18's pg_verifybackup take the copy for a tar backup and report that, not the file.)
+            with open(copy / 'PG_VERSION', 'ab') as handle:
+                handle.write(b'x')
             result = subprocess.run(['pg_verifybackup', str(copy)], capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('PG_VERSION', result.stderr)
