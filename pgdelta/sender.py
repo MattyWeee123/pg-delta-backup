@@ -539,6 +539,7 @@ class _Sender:
         self.live_timeout = live.DEFAULT_TIMEOUT if live_timeout is None else live_timeout
         self.checkpoint = checkpoint
         self.live = self.reader = self.watch = None
+        self.wal_streamed = False  # ACCEPT "wal_stream": the receiver streams the WAL (pgdelta.walstream)
         self.appended = []
         # Whether the receiver refreshes B in place (from ACCEPT; null until it arrives).
         self.in_place = None
@@ -758,6 +759,10 @@ class _Sender:
         self.in_place = accept.get('in_place', False)
         if type(self.in_place) is not bool:
             raise ProtocolError('ACCEPT in_place must be true or false')
+        # The receiver streams the WAL itself (pgdelta.walstream): only a live source sends WAL at all.
+        self.wal_streamed = accept.get('wal_stream', False)
+        if self.wal_streamed not in (False, True) or (self.wal_streamed and self.live is None):
+            raise ProtocolError('ACCEPT wal_stream must be true or false, and true only for a live source')
         self.mode = 'reuse' if self.reuse else 'full'
         self.max_run = max(1, RUN_BYTES // self.block)
         self.max_request = protocol.max_nodes_per_request(self.node_blocks)
@@ -774,6 +779,10 @@ class _Sender:
         self._mark('receiver_finish')
         try:
             final = self.inbox.wait(lambda: self.inbox.complete, 'COMPLETE', 'complete')
+            if self.live is not None and self.wal_streamed:
+                # The receiver has the WAL it streamed: the slot that kept it may go now.
+                self.live.finish()
+                self.watch.stop()
         except ChannelClosed as exc:
             raise ChannelClosed(f'{exc}. Every file was sent, so the receiver may have published the output '
                                 f'anyway: check its log and the receipt beside the output '
@@ -871,8 +880,18 @@ class _Sender:
             self.identity = self.selection.identity
 
     def _end_live(self, first_index):
-        """pg_backup_stop, then the WAL segments, history files and backup_label, appended; then drop the slot."""
+        """pg_backup_stop, then the WAL segments, history files and backup_label, appended; then drop the slot.
+
+        When the receiver streams the WAL (ACCEPT "wal_stream"), the segments are left out: APPEND gives their
+        range instead, and the slot is dropped only once the receiver's COMPLETE says it has them.
+        """
         entries = self.live.stop()
+        wal = None
+        if self.wal_streamed:
+            segments = {f'{live.WAL_DIRECTORY}/{name}' for _, name in self.live.wal}
+            entries = [entry for entry in entries if entry.path not in segments]
+            wal = {'timeline': self.live.timeline, 'start_lsn': live.format_lsn(self.live.start_lsn),
+                   'stop_lsn': live.format_lsn(self.live.stop_lsn), 'segment_size': self.live.segment_size}
         for entry in entries:
             if entry.path == live.BACKUP_LABEL:
                 self.reader.pin(entry.path, self.live.backup_label)
@@ -880,10 +899,14 @@ class _Sender:
                 self.reader.hold(entry.path, self.live.segment_check(entry.path))
         self.appended = entries
         self.file_count += len(entries)
-        self._send_json(protocol.APPEND, {'files': [[entry.path, entry.size, entry.mode] for entry in entries]})
+        append = {'files': [[entry.path, entry.size, entry.mode] for entry in entries]}
+        if wal is not None:
+            append['wal'] = wal
+        self._send_json(protocol.APPEND, append)
         self._send_files(entries, first_index)
-        self.live.finish()
-        self.watch.stop()  # the slot is dropped: waiting on the receiver from here on holds nothing on the source
+        if not self.wal_streamed:
+            self.live.finish()
+            self.watch.stop()  # the slot is dropped: waiting on the receiver from here on holds nothing on the source
 
     def _source_file(self, path):
         """The file read for the listed `path` (datadir: an unlogged relation's main fork is its init fork)."""

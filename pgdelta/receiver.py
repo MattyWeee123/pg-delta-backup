@@ -83,7 +83,7 @@ from pgdelta.flush import DEFAULT_FSYNC, FSYNC_CHOICES, WRITEBACK_BYTES
 from pgdelta.hashing import (ALGORITHMS, DEFAULT_ALGORITHM, DIGEST_SIZE, KEY_SIZE, SUB_BLOCK, Hasher,
                              usable)
 from pgdelta.identity import gate, read_identity, reuse_policy
-from pgdelta.inventory import MODE_MASK, parse_entries, require_plain, scan
+from pgdelta.inventory import MODE_MASK, FileEntry, parse_entries, require_plain, scan
 from pgdelta.protocol import ChannelClosed
 from pgdelta.tree import (BACKENDS, DEFAULT_BACKEND, DEFAULT_JOBS, HashPool, _SizeChanged, hash_file,
                           node_count, open_regular, page_count, pread_exact)
@@ -365,8 +365,11 @@ class _Counts:
 
 class _Receiver:
     def __init__(self, channel, setup, jobs, hash_backend=DEFAULT_BACKEND, rebuild=DEFAULT_REBUILD,
-                 prefetch=None, fsync=DEFAULT_FSYNC, launched=None, listening=None):
+                 prefetch=None, fsync=DEFAULT_FSYNC, launched=None, listening=None, wal_stream=None):
         self.channel, self.setup = channel, setup
+        # --wal-conn (pgdelta.walstream): pg_receivewal, already streaming the source's WAL; used only for a live
+        # source (its HELLO says "appends"), which then sends no WAL segment itself.
+        self.wal_stream, self.wal_streaming, self.wal_range = wal_stream, False, None
         # --compress zstd, when the sender offered it: the codec if this end can decompress, and what it did.
         self.codec = self.compress_offer = None
         # EXP-47: compressed runs are decompressed on a pool of `jobs` threads as they arrive and written in order;
@@ -453,6 +456,8 @@ class _Receiver:
             raise
         finally:
             self.stop.set()
+            if self.wal_stream is not None:
+                self.wal_stream.close()
             if self.syncer is not None:
                 # Files not yet fsynced are closed without it: nothing was published or committed.
                 self.syncer.close(JOIN_SECONDS)
@@ -603,6 +608,12 @@ class _Receiver:
                         and (self.in_place or self.rebuild == 'copy-patch'))
         if self.subpage:
             accept['subpage'] = SUB_BLOCK
+        if self.wal_stream is not None:
+            if self.appends:
+                self.wal_streaming = accept['wal_stream'] = True
+            else:  # a stopped source sends no WAL at all
+                self.wal_stream.close()
+                self.wal_stream = None
         self.channel.send_json(protocol.ACCEPT, accept)
         self._start_pool()
         self._start_fsync()
@@ -1177,8 +1188,11 @@ class _Receiver:
         if self.current is not None or self.next_file != len(self.files):
             raise ProtocolError('APPEND arrived before every listed file was transferred')
         info = protocol.decode_json(payload, 'APPEND')
-        if set(info) != {'files'}:
-            raise ProtocolError(f'APPEND fields must be just "files", not {sorted(info)}')
+        fields = {'files', 'wal'} if self.wal_streaming else {'files'}
+        if set(info) != fields:
+            raise ProtocolError(f'APPEND fields must be {sorted(fields)}, not {sorted(info)}')
+        if self.wal_streaming:
+            self.wal_range = _wal_range(info['wal'])
         _, entries = parse_entries([[entry.path, entry.mode] for entry in self.directories], info['files'])
         taken = {entry.path for entry in self.files}
         clashes = sorted(entry.path for entry in entries if entry.path in taken)
@@ -1250,6 +1264,8 @@ class _Receiver:
         if self.counts.files_written != len(self.files):
             raise TransferError(f'internal error: {self.counts.files_written} of {len(self.files)} files '
                                 f'were written; not {"committing" if self.in_place else "publishing"}')
+        if self.wal_streaming:
+            self._finish_wal_stream()
         started = time.perf_counter()
         if self.in_place:
             self._finish_in_place()
@@ -1274,6 +1290,19 @@ class _Receiver:
         self.final_stats = self.stats()
         self.channel.send_json(protocol.COMPLETE, {'published': True, 'receiver': self.final_stats})
         return dict(self.final_stats, acknowledged=True, acknowledgement_error=None)
+
+    def _finish_wal_stream(self):
+        """The streamed WAL the backup needs, moved into the copy's pg_wal and kept like any listed file."""
+        timeline, start, stop, size = self.wal_range
+        root = self.setup.basis if self.in_place else self.staging
+        try:
+            names = self.wal_stream.finish(timeline, start, stop, size, root / 'pg_wal')
+        except OSError as exc:
+            raise TransferError(f'cannot move the streamed WAL into the copy: {exc}') from exc
+        fsync_dir(root / 'pg_wal')
+        self.files.extend(FileEntry(f'pg_wal/{name}', size, 0o600) for name in names)
+        self.total_bytes += size * len(names)
+        self.next_file = len(self.files)
 
     def _mark_published(self):
         """EXP-13's publish_s: O's publication (in place, B's commit) and its receipt are durable now."""
@@ -1479,12 +1508,28 @@ class _Receiver:
                                  'backend': None if self.codec is None else self.codec.backend,
                                  **{key: round(value, 6) if isinstance(value, float) else value
                                     for key, value in self.decompress_counts.items()}}
+        if self.wal_streaming:
+            # Only when streamed, so a session without --wal-conn keeps its COMPLETE frame's bytes.
+            stats['wal_stream'] = self.wal_stream.summary(None if self.wal_range is None else self.wal_range[3])
         if self.subpage_offer is not None:
             # Only when offered, so a session without --subpage keeps its COMPLETE frame's bytes.
             stats['subpage'] = {'offered': self.subpage_offer, 'accepted': self.subpage,
                                 **{key: round(value, 6) if isinstance(value, float) else value
                                    for key, value in self.subpage_counts.items()}}
         return stats
+
+
+def _wal_range(wal):
+    """APPEND's "wal" (a live source whose WAL was streamed): (timeline, start LSN, stop LSN, segment size)."""
+    from pgdelta import live
+    try:
+        timeline, size = wal['timeline'], wal['segment_size']
+        start, stop = live.parse_lsn(wal['start_lsn']), live.parse_lsn(wal['stop_lsn'])
+        live.wal_file_name(timeline, start // live.check_segment_size(size), size)
+        live.wal_segment_numbers(start, stop, size)
+    except (KeyError, TypeError, PgDeltaError) as exc:
+        raise ProtocolError(f'APPEND has a malformed "wal": {wal!r}') from exc
+    return timeline, start, stop, size
 
 
 def _rounded(seconds):
@@ -1494,7 +1539,7 @@ def _rounded(seconds):
 def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None, pg_controldata=None,
                  reuse_any_basis=False, local_source=None, jobs=DEFAULT_JOBS, hash_backend=DEFAULT_BACKEND,
                  rebuild=DEFAULT_REBUILD, prefetch=None, in_place=False,
-                 fsync=DEFAULT_FSYNC, launched=None, listening=None, events=None):
+                 fsync=DEFAULT_FSYNC, launched=None, listening=None, events=None, wal_stream=None):
     """Run one session as the receiver and return its statistics dict.
 
     Pass a ReceiverSetup from prepare_receiver(), or basis and output to run
@@ -1516,6 +1561,7 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
     protocol timers publish_s and hello_wait_s count from them, or, when
     they are None, from the session's start after the local checks (EXP-13).
     `events`: a path ('-': stdout) for the receiver's progress every 0.1 s (_ReceiverProgress), or None.
+    `wal_stream`: a started pgdelta.walstream.WalStream (--wal-conn), which this session then owns and closes.
     """
     if setup is None:
         try:
@@ -1528,7 +1574,8 @@ def run_receiver(channel, basis=None, output=None, *, setup=None, identity=None,
             except PgDeltaError:
                 pass
             raise
-    session = _Receiver(channel, setup, jobs, hash_backend, rebuild, prefetch, fsync, launched, listening)
+    session = _Receiver(channel, setup, jobs, hash_backend, rebuild, prefetch, fsync, launched, listening,
+                        wal_stream=wal_stream)
     progress = _ReceiverProgress(session, events)
     ok = False
     try:

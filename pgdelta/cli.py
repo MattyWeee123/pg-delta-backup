@@ -11,7 +11,7 @@ import tempfile
 import time
 import traceback
 
-from pgdelta import datadir, flush, inplace, live, placement, prefetch, receiver, sender, transport
+from pgdelta import datadir, flush, inplace, live, placement, prefetch, receiver, sender, transport, walstream
 from pgdelta.errors import EXIT_TRANSFER_FAILURE, InvalidInput, PgDeltaError, TransferError
 from pgdelta.hashing import ALGORITHMS, DEFAULT_ALGORITHM, NODE_BLOCKS
 from pgdelta.identity import read_identity
@@ -415,6 +415,13 @@ def build_parser():
     _rebuild_options(receive)
     _prefetch_options(receive)
     _tls_options(receive, 'the sender')
+    receive.add_argument('--wal-conn', metavar='CONNINFO',
+                         help="stream a live source's WAL with PostgreSQL's pg_receivewal over this replication "
+                              'connection to the source server (as pg_basebackup -d), from before the sender '
+                              'connects, instead of the sender sending it after the data files; needs --listen')
+    receive.add_argument('--pg-receivewal', metavar='PATH',
+                         help='the pg_receivewal binary for --wal-conn (default: beside --basis-pg-controldata, '
+                              'else from PATH)')
     receive.add_argument('--events', metavar='FILE',
                          help="write the receiver's progress as JSON lines here, about every 0.1 s, for profiling "
                               "('-': stdout, not with --stdio)")
@@ -497,6 +504,8 @@ def _receive(args):
     if args.stdio:
         if events == '-':
             raise InvalidInput('--events - would write to stdout, which --stdio uses for the protocol')
+        if args.wal_conn:
+            raise InvalidInput('--wal-conn needs --listen: the stream must begin before the sender connects')
         channel = transport.stdio_channel()
         prefetched = prefetch.not_run(args.prefetch_basis, 'stdio: the sender is connected from the start')
         try:
@@ -516,7 +525,24 @@ def _receive(args):
         if tls is None and not transport.is_loopback(host):
             log('warning: the TCP transport is neither authenticated nor encrypted; '
                 'use --tls-cert, --tls-key and --tls-ca, or a trusted network')
-        listener = transport.listen(host, port)
+        wal_stream = None
+        if args.wal_conn:
+            # Streaming before listening: the sender can only call pg_backup_start after the stream began.
+            wal_stream = walstream.WalStream(
+                args.wal_conn, walstream.stream_directory(args.basis if args.in_place else args.output),
+                args.pg_receivewal or walstream.default_binary(_basis_controldata(args)))
+            try:
+                wal_stream.start()
+            except BaseException:
+                wal_stream.close()
+                raise
+            log(f'streaming the source\'s WAL from segment {wal_stream.first} ({wal_stream.binary})')
+        try:
+            listener = transport.listen(host, port)
+        except BaseException:
+            if wal_stream is not None:
+                wal_stream.close()
+            raise
         listening = time.perf_counter()
 
         def wait():
@@ -533,12 +559,15 @@ def _receive(args):
         log(prefetch.describe(prefetched))
         try:
             stats = receiver.run_receiver(channel, setup=setup, prefetch=prefetched, launched=launched,
-                                          listening=listening, events=events, **_receiver_engine(args))
+                                          listening=listening, events=events, wal_stream=wal_stream,
+                                          **_receiver_engine(args))
             if channel.tls is not None:
                 stats['tls'] = channel.tls
             return stats
         finally:
             channel.close()
+            if wal_stream is not None:
+                wal_stream.close()
 
 
 def _receiver_engine(args):

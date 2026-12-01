@@ -466,7 +466,7 @@ class AppendTests(unittest.TestCase):
             (clash, True, False, ProtocolError, 'already listed'),
             (orphan, True, False, InvalidInput, 'no listed parent'),
             (reserved, True, True, InvalidInput, 'reserves'),
-            (extra_field, True, False, ProtocolError, 'just "files"'),
+            (extra_field, True, False, ProtocolError, "APPEND fields must be ['files']"),
             (clash, None, False, ProtocolError, 'unexpected APPEND'),  # not announced
         ]
         for script, appends, in_place, error, message in cases:
@@ -598,17 +598,40 @@ class StubServerTestCase(unittest.TestCase):
                  ('pg_drop_replication_slot', 'drop slot'))
         return [next(name for key, name in names if key in sql) for sql in self.statements()]
 
-    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, sender_options=None, **extra_env):
+    def run_live(self, output=None, in_place=False, basis=None, checkpoint=None, sender_options=None,
+                 wal_stream=None, **extra_env):
         basis = basis or self.root / 'B'
         if not basis.exists():
             write_tree(basis, {'PG_VERSION': b'17\n', CONTROL_FILE: control_file(9)})
         options = {'checkpoint': checkpoint} if checkpoint else {}
         options.update(sender_options or {})
+        receiver_options = {'in_place': True} if in_place else {}
+        if wal_stream is not None:
+            receiver_options['wal_stream'] = wal_stream
         with self.env(**extra_env):
             return transfer(self.datadir, basis, None if in_place else (output or self.root / 'O'),
                             source_kind='live', pg_controldata=self.stub, pg_conn='host=stub user=u password=pw',
-                            psql=self.psql, receiver_options={'in_place': in_place} if in_place else None,
-                            **options)
+                            psql=self.psql, receiver_options=receiver_options or None, **options)
+
+
+class FakeWalStream:
+    """pgdelta.walstream.WalStream's part the receiver uses, the stream being the stub server's own pg_wal."""
+
+    def __init__(self, pg_wal):
+        self.pg_wal, self.calls, self.closed = pg_wal, [], False
+
+    def finish(self, timeline, start_lsn, stop_lsn, segment_size, pg_wal):
+        self.calls.append((timeline, start_lsn, stop_lsn, segment_size))
+        names = [name for _, name in live.wal_segments(timeline, start_lsn, stop_lsn, segment_size)]
+        for name in names:
+            shutil.copyfile(self.pg_wal / name, pg_wal / name)
+        return names
+
+    def close(self):
+        self.closed = True
+
+    def summary(self, segment_size=None):
+        return {'segments': len(self.calls)}
 
 
 class StubSessionTests(StubServerTestCase):
@@ -657,6 +680,30 @@ class StubSessionTests(StubServerTestCase):
         self.assert_holds_the_live_copy(self.root / 'O')
         self.assert_live_stats(outcome.sender)
         self.assertEqual(outcome.receiver['appended_files'], 4)
+        settle(self)
+
+    def test_the_wal_streamed_by_the_receiver_is_not_sent(self):
+        # --wal-conn on receive (pgdelta.walstream): APPEND gives the WAL range instead of the segments, the copy
+        # gets them from the stream, and the slot that kept them is dropped only after the receiver's COMPLETE.
+        stream, sent, dropped = FakeWalStream(self.datadir / 'pg_wal'), [], []
+        real_finish = live.LiveSource.finish
+
+        def finish(source):
+            dropped.append(bool(stream.calls))  # the receiver had finished its stream already
+            return real_finish(source)
+
+        with mock.patch.object(live.LiveSource, 'finish', finish):
+            outcome = self.run_live(wal_stream=stream)
+        self.assertIsNone(outcome.sender_error, repr(outcome.sender_error))
+        self.assertIsNone(outcome.receiver_error, repr(outcome.receiver_error))
+        self.assert_holds_the_live_copy(self.root / 'O')
+        self.assertEqual(stream.calls, [(1, live.parse_lsn(START), live.parse_lsn(STOP), SEGMENT)])
+        self.assertTrue(stream.closed)
+        self.assertEqual(dropped, [True])
+        self.assertEqual(outcome.sender['live']['files_sent_whole'], 1)  # only the history file
+        self.assertEqual(outcome.sender['live']['appended_files'], 2)  # the history file and backup_label
+        self.assertEqual(outcome.receiver['appended_files'], 2)
+        self.assertEqual(outcome.receiver['wal_stream'], {'segments': 1})
         settle(self)
 
     def test_new_copy_hashing_ahead_on_read_threads_with_sha256(self):
