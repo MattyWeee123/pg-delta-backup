@@ -30,7 +30,7 @@ from pgdelta_support import REPO_ROOT, channel_pair, python_command, snapshot, s
 
 # pgdelta_frames' session as the code before EXP-13 sent it (commit BASE_COMMIT, recorded with
 # `python tests/pgdelta_frames.py [WINDOW]`). The window orders the source-to-dest stream; nothing else.
-BASE_COMMIT = '3c0b8fa'
+BASE_COMMIT = '30abccd'  # protocol 2 (December 1, 2026)
 # Protocol 2 (December 1, 2026): FILE_DONE lost its file digest and the receiver's COMPLETE its verification
 # statistics, on purpose; every other frame is byte for byte what EXP-13's baseline sent.
 BEFORE_SOURCE_TO_DEST = {
@@ -111,7 +111,7 @@ class WireTests(TreeTestCase):
         old = self.root / 'before'
         with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
             tar.extractall(old, filter='data')
-        self.assertFalse((old / 'pgdelta' / 'waits.py').exists())
+        self.assertIn('PROTOCOL_VERSION = 2', (old / 'pgdelta' / 'protocol.py').read_text())  # the same protocol
         env = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
         env['PYTHONPATH'] = str(old)
         for window in (4, 16):
