@@ -16,6 +16,9 @@
  *   thread never returns to Python between runs.
  * pgd_mask_page, pgd_mask_run: the masked page comparison's canonical form of heap and btree pages (December 7;
  *   pgdelta/pagemask.py is the reference and documents the rules).
+ * pgd_hmac_sha256_masked_leaves: pgd_hmac_sha256_leaves of each 8 KiB page's canonical form, masked in a scratch
+ *   copy of one page inside the leaf loop (owner's yes, December 7: step 6 measured +22% CPU when each whole run
+ *   was masked into a new buffer before hashing). A short last piece is hashed as it is.
  */
 #include <errno.h>
 #include <poll.h>
@@ -39,17 +42,32 @@ int SHA256_Init(SHA256_CTX *c);
 int SHA256_Update(SHA256_CTX *c, const void *data, size_t len);
 int SHA256_Final(unsigned char *md, SHA256_CTX *c);
 
-int pgd_version(void) { return 3; }
+int pgd_version(void) { return 4; }
+
+static long hmac_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
+                        size_t block, unsigned char *out, size_t digest_size, int kind, int level);
+int pgd_mask_page(unsigned char *page, int kind, int level);
 
 long pgd_hmac_sha256_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
                             size_t block, unsigned char *out, size_t digest_size)
 {
+    return hmac_leaves(key, key_len, data, len, block, out, digest_size, 0, 1);
+}
+
+/* The leaf loop; kind 0 hashes the pages as they are, PGD_MASK_HEAP or PGD_MASK_BTREE each 8 KiB page's canonical
+ * form at `level` (see pgd_hmac_sha256_masked_leaves). */
+static long hmac_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
+                        size_t block, unsigned char *out, size_t digest_size, int kind, int level)
+{
     unsigned char k[64], pad[64], md[32];
+    unsigned char scratch[8192] __attribute__((aligned(16)));
     SHA256_CTX inner, outer, c;
     size_t offset, i;
     long count = 0;
 
     if (block == 0 || digest_size == 0 || digest_size > 32)
+        return -1;
+    if (kind != 0 && (block != sizeof scratch || (level != 1 && level != 2)))
         return -1;
     memset(k, 0, sizeof k);
     if (key_len > 64) {
@@ -69,8 +87,14 @@ long pgd_hmac_sha256_leaves(const unsigned char *key, size_t key_len, const unsi
     SHA256_Update(&outer, pad, 64);
     for (offset = 0; offset < len; offset += block, count++) {
         size_t piece = len - offset < block ? len - offset : block;
+        const unsigned char *bytes = data + offset;
+        if (kind != 0 && piece == sizeof scratch) {
+            memcpy(scratch, bytes, sizeof scratch);
+            pgd_mask_page(scratch, kind, level);  /* 0 (not masked) leaves the copy as the page is */
+            bytes = scratch;
+        }
         c = inner;
-        SHA256_Update(&c, data + offset, piece);
+        SHA256_Update(&c, bytes, piece);
         SHA256_Final(md, &c);
         c = outer;
         SHA256_Update(&c, md, 32);
@@ -288,6 +312,16 @@ long pgd_mask_run(const unsigned char *data, size_t len, unsigned char *out, int
     for (offset = 0; offset < len; offset += BLCKSZ)
         masked += pgd_mask_page(out + offset, kind, level);
     return masked;
+}
+
+/* pgd_hmac_sha256_leaves of each 8 KiB page's canonical form (kind PGD_MASK_HEAP or PGD_MASK_BTREE, level 1 or 2):
+ * the pieces hashed, or -1 (block not 8 KiB, a bad kind or level). */
+long pgd_hmac_sha256_masked_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
+                                   size_t block, unsigned char *out, size_t digest_size, int kind, int level)
+{
+    if (kind != PGD_MASK_HEAP && kind != PGD_MASK_BTREE)
+        return -1;
+    return hmac_leaves(key, key_len, data, len, block, out, digest_size, kind, level);
 }
 
 /* ---- The native send loop ----------------------------------------------------------------------------------- */

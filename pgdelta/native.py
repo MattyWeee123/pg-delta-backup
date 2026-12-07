@@ -21,7 +21,7 @@ import sysconfig
 SOURCE = Path(__file__).with_name('native.c')
 LIBRARY = Path(__file__).with_name('_native' + ('.dylib' if sys.platform == 'darwin' else '.so'))
 DISABLE_ENV = 'PGDELTA_NO_NATIVE'  # set to 1: the Python code paths only (tests compare the two)
-VERSION = 3  # 2: pgd_send_runs; 3: pgd_mask_page, pgd_mask_run
+VERSION = 4  # 2: pgd_send_runs; 3: pgd_mask_page, pgd_mask_run; 4: pgd_hmac_sha256_masked_leaves
 BLCKSZ = 8192
 
 _library = None
@@ -86,6 +86,10 @@ def load():
     library.pgd_mask_page.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     library.pgd_mask_run.restype = ctypes.c_long
     library.pgd_mask_run.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    library.pgd_hmac_sha256_masked_leaves.restype = ctypes.c_long
+    library.pgd_hmac_sha256_masked_leaves.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p,
+                                                      ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p,
+                                                      ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
     _library = library
     return library
 
@@ -103,13 +107,19 @@ def _address(buffer):
     return ctypes.c_void_p(ctypes.addressof(holder)), holder
 
 
-def hmac_sha256_leaves(library, key, data, block, digest_size):
-    """HMAC-SHA256(key, piece)[:digest_size] for each `block`-byte piece of `data`, concatenated."""
+def hmac_sha256_leaves(library, key, data, block, digest_size, kind=0, level=1):
+    """HMAC-SHA256(key, piece)[:digest_size] for each `block`-byte piece of `data`, concatenated; with `kind` (heap
+    or btree), of each 8 KiB page's canonical form at `level`, masked page by page inside the loop (a short last
+    piece as it is)."""
     length = memoryview(data).nbytes
     count = -(-length // block)
     out = ctypes.create_string_buffer(count * digest_size)
     pointer, holder = _address(data)
-    done = library.pgd_hmac_sha256_leaves(key, len(key), pointer, length, block, out, digest_size)
+    if kind:
+        done = library.pgd_hmac_sha256_masked_leaves(key, len(key), pointer, length, block, out, digest_size, kind,
+                                                     level)
+    else:
+        done = library.pgd_hmac_sha256_leaves(key, len(key), pointer, length, block, out, digest_size)
     del holder
     if done != count:
         raise RuntimeError(f'pgd_hmac_sha256_leaves hashed {done} pieces, not {count}')

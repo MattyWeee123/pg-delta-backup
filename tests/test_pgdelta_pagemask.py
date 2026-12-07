@@ -285,6 +285,35 @@ class Native(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.mask_run(self.library, run, HEAP, 0)
 
+    def test_masked_leaves_hash_the_references_canonical_form(self):
+        """pgd_hmac_sha256_masked_leaves (the mask inside the leaf loop, owner's yes after step 6): each page's digest
+        is the digest of pagemask.mask's bytes, for every page above, randomly damaged ones and a new page; a short
+        last piece is hashed as it is; a bad block, kind or level fails."""
+        key, rng = bytes(range(32)), random.Random(7)
+        pages = [(page, kind) for _, page, kind in self.pages()]
+        for i in range(300):
+            base, kind = ((heap_base, HEAP), (leaf_base, BTREE), (internal_base, BTREE))[i % 3]
+            page = base()
+            page[rng.randrange(PAGE) if i % 2 else rng.randrange(24 + 4 * 9)] ^= 1 << rng.randrange(8)
+            pages.append((bytes(page), kind))
+        pages.append((bytes(PAGE), HEAP))
+        for kind in (HEAP, BTREE):
+            for level in (M1, M2):
+                run = b''.join(page for page, k in pages if k == kind) + b'tail'
+                reference = b''.join(pagemask.mask(run[i:i + PAGE], kind, level)
+                                     for i in range(0, len(run) - 4, PAGE)) + b'tail'
+                with self.subTest(kind=kind, level=level):
+                    self.assertEqual(native.hmac_sha256_leaves(self.library, key, run, PAGE, 16, kind, level),
+                                     native.hmac_sha256_leaves(self.library, key, reference, PAGE, 16))
+                    self.assertEqual(native.hmac_sha256_leaves(self.library, key, memoryview(run)[:PAGE * 3], PAGE,
+                                                               16, kind, level),
+                                     native.hmac_sha256_leaves(self.library, key, reference[:PAGE * 3], PAGE, 16))
+        for block, kind, level in ((512, HEAP, M1), (PAGE, 3, M1), (PAGE, HEAP, 0), (PAGE, BTREE, 3)):
+            with self.subTest(block=block, kind=kind, level=level), self.assertRaises(RuntimeError):
+                native.hmac_sha256_leaves(self.library, key, bytes(heap_base()), block, 16, kind, level)
+        with self.assertRaises(ValueError):
+            hashing.Hasher(key, 'sha256').leaves(bytes(heap_base()), PAGE, (HEAP, 0))
+
 
 class Digests(unittest.TestCase):
     """The leaf digests follow the canonical form, with every hash and with or without the native core."""

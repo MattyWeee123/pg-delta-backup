@@ -118,6 +118,11 @@ class Hasher:
         if mask is not None and mask[0] != pagemask.NONE:
             if block != BLOCK:
                 raise ValueError(f'masked leaves are {BLOCK}-byte pages, not {block}-byte blocks')
+            if self._native is not None and len(data):  # masked page by page inside the native leaf loop
+                from pgdelta import native
+                if mask[1] not in pagemask.LEVELS:
+                    raise ValueError(f'mask level must be one of {pagemask.LEVELS}, not {mask[1]!r}')
+                return native.hmac_sha256_leaves(self._native, self._leaf_key, data, block, DIGEST_SIZE, *mask)
             view = memoryview(data)
             whole = len(view) - len(view) % BLOCK
             data = pagemask.mask_run(view[:whole], *mask) + bytes(view[whole:])

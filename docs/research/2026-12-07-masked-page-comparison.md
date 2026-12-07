@@ -200,6 +200,14 @@ M2 when provable, else M1) until a held-out session (rule 15).
      - **CPU, sender plus receiver:** +22% with m1, past the registered 15% bar. Wall time: +6.7%.
      - **Inferred, not measured:** the mask is a separate pass that allocates and copies each whole run twice before
        hashing, where step 1 above says to mask a per-page scratch copy inside the leaf loop.
+   - Re-run December 7 (owner's yes: "fuse it"). pgd_hmac_sha256_masked_leaves now masks each page in an 8 KiB scratch
+     copy inside the native leaf loop (library version 4).
+     - **Unchanged:** pages sent are the same and every gate passes on every run.
+     - **The extra page faults are gone,** but CPU is still +17% (bar 15%).
+     - **The mask's own cost, measured:** 0.38 µs per page on top of 2.37 µs for hashing it, about 15% of the
+       measured increase.
+     - **The rest is not explained.** It is mostly sys time and cycles, not instructions, on the receiver. The
+       inferred cause is contention: both ends and both servers share 5 performance and 10 efficiency cores.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
    pre-registered from this run's numbers.
 8. **A held-out session** before any default changes (rule 15).

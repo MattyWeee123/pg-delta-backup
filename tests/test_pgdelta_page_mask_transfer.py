@@ -125,11 +125,15 @@ class TransferTests(unittest.TestCase):
         self.check_output(output, set())
 
     def test_m1_keeps_pages_that_differ_only_in_hint_fields(self):
-        for jobs, backend in ((1, 'thread'), (2, 'process')):
-            with self.subTest(jobs=jobs, backend=backend):
+        # sha256 hashes masked pages in the native leaf loop where the native core is built (the bench's --hash);
+        # the last case also hashes ahead on read-ahead threads, as the bench's sender does.
+        for jobs, backend, extra in ((1, 'thread', {}), (2, 'process', {}), (1, 'thread', {'hash_algorithm': 'sha256'}),
+                                     (2, 'process', {'hash_algorithm': 'sha256', 'hash_ahead': 1 << 30,
+                                                     'read_ahead': 2})):
+            with self.subTest(jobs=jobs, backend=backend, **extra):
                 outcome, output = self.run_transfer(
-                    f'O-m1-{backend}', page_mask=M1, relation_kinds=KINDS, jobs=jobs, hash_backend=backend,
-                    receiver_jobs=jobs, receiver_options={'hash_backend': backend})
+                    f'O-m1-{backend}-{len(extra)}', page_mask=M1, relation_kinds=KINDS, jobs=jobs, hash_backend=backend,
+                    receiver_jobs=jobs, receiver_options={'hash_backend': backend}, **extra)
                 stats = outcome.sender
                 self.assertEqual(stats['pages']['sent'], SENT_OFF - len(KEPT_M1))
                 self.assertEqual(outcome.receiver['pages_received'], SENT_OFF - len(KEPT_M1))
