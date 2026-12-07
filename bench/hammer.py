@@ -100,6 +100,9 @@ DEFAULTS = {
     'page_masks': ['off'],    # pgdelta's --page-mask, one pgdelta-in-place lane each, in this order (the masked
                               # comparison's step 7). More than one: snapshot runs on local SSDs, pgdelta in place
                               # alone; both VMs are staged afresh from the saved database before each later lane
+    'receive_jobs': None,     # pgdelta receive's --jobs, one lane each (with each page mask), as page_masks; None:
+                              # pgdelta_jobs, one lane. The sender keeps pgdelta_jobs (its workers share the source
+                              # with the load)
 }
 PAGE_MASKS = ('off', 'm1')  # m2 is refused by pgdelta until its history check exists
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
@@ -180,7 +183,19 @@ def options(given: dict | None) -> dict:
         raise ValueError(f'hammerdb: page_masks is a list of different masks from {PAGE_MASKS}')
     if masks != ['off'] and (out['snapshot'] is None or out['pageclass']):
         raise ValueError('hammerdb: page_masks other than ["off"] need a snapshot run that copies (not pageclass)')
+    jobs = out['receive_jobs']
+    if jobs is not None:
+        if (not isinstance(jobs, list) or not jobs or len(set(jobs)) != len(jobs)
+                or any(not isinstance(j, int) or isinstance(j, bool) or j < 1 for j in jobs)):
+            raise ValueError('hammerdb: receive_jobs is null or a list of different positive whole numbers')
+        if out['snapshot'] is None or out['pageclass']:
+            raise ValueError('hammerdb: receive_jobs needs a snapshot run that copies (not pageclass)')
     return out
+
+
+def inplace_lanes(h) -> int:
+    """How many pgdelta-in-place lanes a snapshot run has: one per page mask and receiver job count."""
+    return len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
 
 
 # ---- the HammerDB driver ---------------------------------------------------------------------------------------
@@ -593,12 +608,7 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
     inplace = method == 'pgdelta-inplace'
     target = target or ('/data/Bw' if inplace else '/data/O')
     upgrade = h['case'] == 'upgrade'
-    basis_control = f'{PG17}/pg_controldata'
-    receive = [f'--basis {target if inplace else B}', '' if inplace else f'--output {target}',
-               f'--listen 0.0.0.0:{engine.PORT}', f'--basis-pg-controldata {basis_control}', f'--jobs {h["pgdelta_jobs"]}',
-               '--fsync worker', '--prefetch-basis off'] + (['--in-place'] if inplace else []) \
-        + (['--reuse-any-basis'] if upgrade else []) \
-        + [f"--wal-conn 'host={src.ip} user=postgres'", f'--pg-receivewal {PG17}/pg_receivewal']  # WAL streamed
+    receive = _receive_args(h, target, inplace, upgrade, src.ip, lane)
     receiver = dst.popen(f"cd ~/pgd && {mon.pyspy('dest', lane_id)}python3 -m pgdelta receive {' '.join(receive)} "
                          f"{mon.receiver_events(lane_id)}", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _ in range(120):
@@ -639,6 +649,16 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
     pages = stats.get('pages') or {}
     return times, {'elapsed': round(times['t1'] - times['t0'], 3), 'bytes_sent': sent, 'pages_sent': pages.get('sent'),
                    'pages_reused': pages.get('reused'), 'ok': True}
+
+
+def _receive_args(h, target, inplace, upgrade, src_ip, lane) -> list:
+    """pgdelta receive's arguments for a live lane; --jobs from the lane's receive_jobs if it has one."""
+    return [f'--basis {target if inplace else B}', '' if inplace else f'--output {target}',
+            f'--listen 0.0.0.0:{engine.PORT}', f'--basis-pg-controldata {PG17}/pg_controldata',
+            f'--jobs {lane.get("receive_jobs") or h["pgdelta_jobs"]}',
+            '--fsync worker', '--prefetch-basis off'] + (['--in-place'] if inplace else []) \
+        + (['--reuse-any-basis'] if upgrade else []) \
+        + [f"--wal-conn 'host={src_ip} user=postgres'", f'--pg-receivewal {PG17}/pg_receivewal']  # WAL streamed
 
 
 def _send_args(h, dst_ip, src_bin, lane) -> list:
@@ -1022,7 +1042,7 @@ def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, truste
     facts['start_lsn'] = start_lsn
     try:
         for index, lane in enumerate(sorted(cfg.lanes(), key=lambda lane: lane['method'] != 'pgdelta-inplace')):
-            if index and len(h['page_masks']) > 1:  # every lane from the same saved database (config.py checks)
+            if index and inplace_lanes(h) > 1:  # every lane from the same saved database (config.py checks)
                 with step('restage:' + lane['id']):
                     _stop(src, PG17, '/data/S', check=False)
                     facts.setdefault('restage', {})[lane['id']] = _restage(src, dst, trusted, h, log)

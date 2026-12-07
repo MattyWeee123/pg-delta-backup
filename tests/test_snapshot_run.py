@@ -287,6 +287,30 @@ class PageMasks(unittest.TestCase):
         with self.assertRaises(ValueError):  # a masked lane needs a snapshot run
             config.load({'where': 'gcp', 'workload': 'hammerdb', 'hammerdb': {'page_masks': ['m1']}})
 
+    def test_receive_jobs(self):
+        cfg = config.load({**self.CFG, 'hammerdb': {**self.CFG['hammerdb'], 'page_masks': ['m1'], 'receive_jobs': [8, 16]}})
+        lanes = cfg.lanes()
+        self.assertEqual([(lane['id'], lane['page_mask'], lane['receive_jobs']) for lane in lanes],
+                         [('pgdelta-inplace-m1-rj8', 'm1', 8), ('pgdelta-inplace-m1-rj16', 'm1', 16)])
+        ids = [s['id'] for s in steps.plan(cfg)]
+        self.assertEqual(ids.index('restage:pgdelta-inplace-m1-rj16') + 1, ids.index('lane:pgdelta-inplace-m1-rj16'))
+        self.assertEqual(hammer.inplace_lanes(cfg.hammerdb), 2)
+        one = config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**self.CFG['hammerdb'], 'page_masks': ['m1'],
+                                                                      'receive_jobs': [16]}})
+        self.assertEqual([lane['id'] for lane in one.lanes()], ['pgdelta-inplace-m1-rj16'])  # one lane: no restage
+        h = self.CFG['hammerdb']
+        for bad in ([], [0], [8, 8], 'x', [True], [2.5]):
+            with self.assertRaises(ValueError, msg=bad):
+                config.load({**self.CFG, 'hammerdb': {**h, 'receive_jobs': bad}})
+        args = [' '.join(hammer._receive_args(cfg.hammerdb, '/data/S', True, False, '10.0.0.2', lane)) for lane in lanes]
+        self.assertIn('--jobs 8 ', args[0])
+        self.assertIn('--jobs 16 ', args[1])
+        self.assertIn('--jobs 8 ', ' '.join(hammer._receive_args(cfg.hammerdb, '/data/S', True, False, 'x', {})))
+        self.assertEqual(args[0].replace('--jobs 8 ', '--jobs 16 '), args[1])  # nothing else differs
+        self.assertIn('--in-place', args[0])
+        with self.assertRaises(ValueError):  # two lanes need the restaging (local SSDs)
+            config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**h, 'page_masks': ['m1'], 'receive_jobs': [8, 16]}})
+
     def test_send_args(self):
         h = config.load(self.CFG).hammerdb
         off, m1 = (hammer._send_args(h, '10.0.0.3', '/pg', lane) for lane in config.load(self.CFG).lanes())
