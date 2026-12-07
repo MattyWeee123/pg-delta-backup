@@ -244,6 +244,13 @@ M2 when provable, else M1) until a held-out session (rule 15).
      - Every prediction held. All five are in the pre-registration, kept outside the repository.
      - The local model didn't predict the gain (pages sent m1/off: 0.921 locally, 0.334 on the VM). The offline
        classification of the VM's own pages did.
+   - Follow-up December 7, the receiver's job count with m1 (bench `hammerdb.receive_jobs`, 2cafd53):
+     - **The control reproduced:** receiver jobs 8 took 13.89 s, against step 7's 13.95 s.
+     - **Jobs 16:** hashing the old copy fell from 11.70 to 8.82 s, but the copy only from 13.89 to 13.44 s (0.968),
+       a tie under the 5% bar. The destination's cores were all busy half the copy, and its writing and the sender's
+       send loop slowed.
+     - **Not changed:** the job count, or the receiver's per-page work. Removing the mask's cost there (about 1.4 s
+       of hashing) would save at most about 3% of the copy.
 8. **A held-out session** before any default changes (rule 15).
 
 Rough effort: steps 1-5 one to two days; the VM session about $3-5.
