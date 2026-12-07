@@ -97,7 +97,11 @@ DEFAULTS = {
                               # share of the measured link (each copy must also ship the WAL written meanwhile)
     'pageclass': False,       # snapshot runs, pgdelta in place only: when the meter fires, stop the load and classify
                               # every page against the old copy instead of copying (bench/monitor/pageclass.py)
+    'page_masks': ['off'],    # pgdelta's --page-mask, one pgdelta-in-place lane each, in this order (the masked
+                              # comparison's step 7). More than one: snapshot runs on local SSDs, pgdelta in place
+                              # alone; both VMs are staged afresh from the saved database before each later lane
 }
+PAGE_MASKS = ('off', 'm1')  # m2 is refused by pgdelta until its history check exists
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
 CONSISTENCY = """SELECT json_build_object(
@@ -170,6 +174,12 @@ def options(given: dict | None) -> dict:
         raise ValueError('hammerdb: pageclass needs a snapshot run (the old copy is the standby that followed)')
     if not isinstance(out['wal_link_max'], (int, float)) or not 0 < out['wal_link_max'] <= 1:
         raise ValueError('hammerdb: wal_link_max is a share of the link between 0 and 1')
+    masks = out['page_masks']
+    if (not isinstance(masks, list) or not masks or any(m not in PAGE_MASKS for m in masks)
+            or len(set(masks)) != len(masks)):
+        raise ValueError(f'hammerdb: page_masks is a list of different masks from {PAGE_MASKS}')
+    if masks != ['off'] and (out['snapshot'] is None or out['pageclass']):
+        raise ValueError('hammerdb: page_masks other than ["off"] need a snapshot run that copies (not pageclass)')
     return out
 
 
@@ -600,10 +610,7 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
         said = receiver.communicate(timeout=60)[1].decode(errors='replace')
         path.with_suffix('.receiver.stderr').write_text(said)
         raise RuntimeError(f'the pgdelta receiver never started listening: {said.strip()[-400:]}')
-    send = ['--source /data/S', '--source-kind live', "--pg-conn 'host=/tmp user=postgres dbname=postgres'",
-            f'--psql {src_bin}/psql', '--checkpoint fast', f'--pg-controldata {src_bin}/pg_controldata',
-            f'--connect {dst.ip}:{engine.PORT}', f'--jobs {h["pgdelta_jobs"]}', f'--hash {h["pgdelta_hash"]}',
-            '--hash-ahead 64G', '--read-ahead 8', '--events -', '--stats-json /data/send.json']
+    send = _send_args(h, dst.ip, src_bin, lane)
     command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {mon.pyspy('source', lane_id)}python3 -m pgdelta send "
                f"{' '.join(send)}; rc=$?; echo T1 $(date +%s.%N) >&2; exit $rc")
     sender = src.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -632,6 +639,15 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
     pages = stats.get('pages') or {}
     return times, {'elapsed': round(times['t1'] - times['t0'], 3), 'bytes_sent': sent, 'pages_sent': pages.get('sent'),
                    'pages_reused': pages.get('reused'), 'ok': True}
+
+
+def _send_args(h, dst_ip, src_bin, lane) -> list:
+    """pgdelta send's arguments for a live lane; --page-mask only for a lane with a mask (hammerdb.page_masks)."""
+    return ['--source /data/S', '--source-kind live', "--pg-conn 'host=/tmp user=postgres dbname=postgres'",
+            f'--psql {src_bin}/psql', '--checkpoint fast', f'--pg-controldata {src_bin}/pg_controldata',
+            f'--connect {dst_ip}:{engine.PORT}', f'--jobs {h["pgdelta_jobs"]}', f'--hash {h["pgdelta_hash"]}',
+            '--hash-ahead 64G', '--read-ahead 8', '--events -', '--stats-json /data/send.json'] \
+        + ([f"--page-mask {lane['page_mask']}"] if lane.get('page_mask', 'off') != 'off' else [])
 
 
 def check_copy(vm, target, checks, pgbin):
@@ -991,9 +1007,7 @@ def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, truste
         facts['link_mbit_s'] = measure_link(src, dst)
         log(f"  iperf3, one connection: {facts['link_mbit_s']['to_dest']:.0f} Mbit/s to the destination, "
             f"{facts['link_mbit_s']['from_dest']:.0f} back")
-        hba = ''.join(f'host all all {a} trust\\nhost replication all {a} trust\\n'
-                      for a in (trusted or [f'{dst.ip}/32']))
-        src.ssh(f"printf '{hba}' >> /data/S/pg_hba.conf && printf 'summarize_wal = on\\n' >> /data/S/postgresql.conf")
+        _set_up_source(src, dst, trusted)
         facts['database_bytes'] = int(src.ssh('du -sb --exclude=pg_wal /data/S | cut -f1').split()[0])
     if mon.on:
         log('profiling: tools and ceilings …')
@@ -1002,18 +1016,17 @@ def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, truste
     if h['preread']:
         log('reading both copies once …')
         with step('preread'):
-            with ThreadPoolExecutor(2) as pool:
-                outs = list(pool.map(lambda vm: vm.ssh(PREREAD, timeout=24 * 3600).split(), (src, dst)))
-            facts['preread'] = {role: {'bytes': int(o[0]), 's': round(float(o[2]) - float(o[1]), 1)}
-                                for role, o in zip(('source', 'dest'), outs)}
-            dst.ssh('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null')  # its copy is read from disk
-            log('  ' + '; '.join(f"{role} {v['bytes'] / 1e9:.1f} GB in {v['s']:.0f} s "
-                                 f"({v['bytes'] / max(v['s'], 0.1) / 1e6:.0f} MB/s)" for role, v in facts['preread'].items()))
+            facts['preread'] = _preread(src, dst, log)
     _start(src, PG17, '/data/S')
     start_lsn = src.ssh(f'{_psql(PG17)} -c "SELECT redo_lsn FROM pg_control_checkpoint()"').strip()
     facts['start_lsn'] = start_lsn
     try:
-        for lane in sorted(cfg.lanes(), key=lambda lane: lane['method'] != 'pgdelta-inplace'):
+        for index, lane in enumerate(sorted(cfg.lanes(), key=lambda lane: lane['method'] != 'pgdelta-inplace')):
+            if index and len(h['page_masks']) > 1:  # every lane from the same saved database (config.py checks)
+                with step('restage:' + lane['id']):
+                    _stop(src, PG17, '/data/S', check=False)
+                    facts.setdefault('restage', {})[lane['id']] = _restage(src, dst, trusted, h, log)
+                    _start(src, PG17, '/data/S')
             with step('lane:' + lane['id']):
                 log(f"lane {lane['id']} …")
                 try:
@@ -1026,6 +1039,46 @@ def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, truste
                 lane_ends.append(result['t1'])
     finally:
         _stop(src, PG17, '/data/S', check=False)
+
+
+def _set_up_source(src, dst, trusted):
+    """The restored source lets the destination (or the `trusted` addresses) in, and summarizes its WAL."""
+    hba = ''.join(f'host all all {a} trust\\nhost replication all {a} trust\\n'
+                  for a in (trusted or [f'{dst.ip}/32']))
+    src.ssh(f"printf '{hba}' >> /data/S/pg_hba.conf && printf 'summarize_wal = on\\n' >> /data/S/postgresql.conf")
+
+
+def _preread(src, dst, log) -> dict:
+    """Both copies read once; then the destination's cache is dropped, so its copy is read from disk."""
+    with ThreadPoolExecutor(2) as pool:
+        outs = list(pool.map(lambda vm: vm.ssh(PREREAD, timeout=24 * 3600).split(), (src, dst)))
+    got = {role: {'bytes': int(o[0]), 's': round(float(o[2]) - float(o[1]), 1)} for role, o in zip(('source', 'dest'), outs)}
+    dst.ssh('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null')
+    log('  ' + '; '.join(f"{role} {v['bytes'] / 1e9:.1f} GB in {v['s']:.0f} s "
+                         f"({v['bytes'] / max(v['s'], 0.1) / 1e6:.0f} MB/s)" for role, v in got.items()))
+    return got
+
+
+# Before a later lane (hammerdb.page_masks): both PostgreSQL servers stopped, the last lane's files gone, and the
+# disk restored from the snapshot mounted again at /snap for STAGE, which copies it onto the local SSDs afresh.
+RESTAGE = (f"{PG17}/pg_ctl -D /data/S status > /dev/null 2>&1 && {PG17}/pg_ctl -D /data/S -m fast -w stop > /dev/null; "
+           "rm -rf /data/S /data/S.log /data/send.json && "
+           "{ mountpoint -q /snap || sudo mount -o noatime,ro /dev/disk/by-id/google-data /snap; }")
+
+
+def _restage(src, dst, trusted, h, log) -> dict:
+    """Both VMs back to the saved database, as at the session's start: staged afresh from the snapshot's disk,
+    the source set up again, both copies read once. Returns the staging and preread times."""
+    log('staging the saved database afresh on both VMs …')
+    with ThreadPoolExecutor(2) as pool:
+        outs = list(pool.map(lambda vm: vm.ssh(RESTAGE + ' && ' + STAGE, timeout=24 * 3600).split(), (src, dst)))
+    got = {'stage': {role: {'bytes': int(o[-3]), 's': round(float(o[-1]) - float(o[-2]), 1)}
+                     for role, o in zip(('source', 'dest'), outs)}}
+    log('  ' + '; '.join(f"{role} {v['bytes'] / 1e9:.1f} GB in {v['s']:.0f} s" for role, v in got['stage'].items()))
+    _set_up_source(src, dst, trusted)
+    if h['preread']:
+        got['preread'] = _preread(src, dst, log)
+    return got
 
 
 def _snap_lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, log, link_mbit_s, database_bytes, live):

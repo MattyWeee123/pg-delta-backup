@@ -145,7 +145,10 @@ def plan(cfg: RunConfig, publish: bool = False, root: Path | None = None) -> lis
             else 'Build the database')
         add('copy', 'Take the old copy, and keep the source as it was then' if cfg.workload == 'hammerdb'
             else 'Take the old copy, then change 1% of rows')
-    for lane in lanes:
+    restage = snap and len(cfg.hammerdb.get('page_masks', ['off'])) > 1
+    for index, lane in enumerate(lanes):
+        if restage and index:
+            add('restage:' + lane['id'], 'Stage the saved database afresh, read both copies', kind='stage')
         add('lane:' + lane['id'], lane['label'], kind='lane:' + lane['method'], lane=lane['id'])
     if cfg.where == 'gcp':
         add('delete', 'Delete the VMs')

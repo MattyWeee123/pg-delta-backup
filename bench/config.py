@@ -126,6 +126,9 @@ class RunConfig:
                                      'copy beside the old one would not fit')
                 if self.repeats != 1:
                     raise ValueError('a snapshot run has one lane per method (each uses up the old copy)')
+                if len(self.hammerdb['page_masks']) > 1 and (self.methods != ['pgdelta-inplace'] or not self.local_ssds):
+                    raise ValueError('several hammerdb.page_masks stage the saved database afresh for each lane: '
+                                     'pgdelta-inplace alone, on local SSDs')
                 if self.hammerdb.get('pageclass') and self.methods != ['pgdelta-inplace']:
                     raise ValueError('hammerdb.pageclass classifies the old copy the standby kept: methods must be '
                                      '["pgdelta-inplace"] alone')
@@ -157,7 +160,12 @@ class RunConfig:
         from bench.engine import LABELS
         labels = {'pg_basebackup': 'pg_basebackup (copies everything)', **LABELS}
         out = []
+        masks = (self.hammerdb or {}).get('page_masks', ['off']) if self.workload == 'hammerdb' else ['off']
         for method in sorted(self.methods, key=METHODS.index):
+            if method == 'pgdelta-inplace' and masks != ['off']:  # one lane per --page-mask (hammerdb.page_masks)
+                out += [{'id': f'{method}-{m}', 'method': method, 'repeat': 1, 'page_mask': m,
+                         'label': f'{labels[method]} · page mask {m}'} for m in masks]
+                continue
             for k in range(1, self.repeats + 1):
                 suffix = f' · run {k}' if self.repeats > 1 else ''
                 out.append({'id': method if self.repeats == 1 else f'{method}-r{k}', 'method': method,

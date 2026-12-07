@@ -255,6 +255,108 @@ class SnapshotRun(unittest.TestCase):
         self.assertIn('going on without them', said[0])
 
 
+class PageMasks(unittest.TestCase):
+    """hammerdb.page_masks (the masked comparison's step 7): one pgdelta-in-place lane per --page-mask, every lane
+    from the saved database, staged afresh before each later lane."""
+    CFG = {**SNAP, 'local_ssds': 16, 'methods': ['pgdelta-inplace'],
+           'hammerdb': {**SNAP['hammerdb'], 'page_masks': ['off', 'm1']}}
+
+    def test_lanes_and_steps(self):
+        cfg = config.load(self.CFG)
+        self.assertEqual([(lane['id'], lane['page_mask']) for lane in cfg.lanes()],
+                         [('pgdelta-inplace-off', 'off'), ('pgdelta-inplace-m1', 'm1')])
+        ids = [s['id'] for s in steps.plan(cfg)]
+        self.assertNotIn('restage:pgdelta-inplace-off', ids)  # the first lane uses the session's staging
+        self.assertEqual(ids.index('restage:pgdelta-inplace-m1') + 1, ids.index('lane:pgdelta-inplace-m1'))
+        self.assertLess(ids.index('lane:pgdelta-inplace-off'), ids.index('restage:pgdelta-inplace-m1'))
+        plain = config.load({**SNAP, 'local_ssds': 16, 'methods': ['pgdelta-inplace']})
+        self.assertEqual([lane['id'] for lane in plain.lanes()], ['pgdelta-inplace'])  # unchanged by default
+        self.assertNotIn('restage', ' '.join(s['id'] for s in steps.plan(plain)))
+
+    def test_bad_masks(self):
+        h = self.CFG['hammerdb']
+        for bad in ({'hammerdb': {**h, 'page_masks': ['m2']}},  # refused until its history check exists
+                    {'hammerdb': {**h, 'page_masks': []}},
+                    {'hammerdb': {**h, 'page_masks': ['off', 'off']}},
+                    {'hammerdb': {**h, 'page_masks': 'm1'}},
+                    {'local_ssds': 0},  # restaging copies from the snapshot's disk onto local SSDs
+                    {'methods': ['pg_basebackup', 'pgdelta-inplace']},
+                    {'hammerdb': {**h, 'pageclass': True}}):
+            with self.assertRaises(ValueError, msg=bad):
+                config.load({**self.CFG, **bad})
+        with self.assertRaises(ValueError):  # a masked lane needs a snapshot run
+            config.load({'where': 'gcp', 'workload': 'hammerdb', 'hammerdb': {'page_masks': ['m1']}})
+
+    def test_send_args(self):
+        h = config.load(self.CFG).hammerdb
+        off, m1 = (hammer._send_args(h, '10.0.0.3', '/pg', lane) for lane in config.load(self.CFG).lanes())
+        self.assertEqual(m1, off + ['--page-mask m1'])
+        self.assertNotIn('--page-mask', ' '.join(off))
+        self.assertEqual(hammer._send_args(h, '10.0.0.3', '/pg', {'id': 'pgdelta-inplace'}), off)  # as before
+        self.assertIn('--hash sha256', ' '.join(hammer._send_args({**h, 'pgdelta_hash': 'sha256'}, 'x', '/pg', {})))
+
+    def test_restage(self):
+        class FakeVM:
+            def __init__(self, ip):
+                self.ip, self.said = ip, []
+
+            def ssh(self, command, check=True, timeout=None):
+                self.said.append(command)
+                if 'cd /snap/S' in command:
+                    return '117674079296 100.0 271.5\n'
+                if 'xargs -0 -n 64 -P 8 cat' in command:
+                    return '49172706547 10.0 11.5\n'
+                return ''
+
+        src, dst = FakeVM('10.0.0.2'), FakeVM('10.0.0.3')
+        got = hammer._restage(src, dst, None, {'preread': True}, log=lambda m: None)
+        self.assertEqual(got['stage']['source'], {'bytes': 117674079296, 's': 171.5})
+        self.assertEqual(got['preread']['dest'], {'bytes': 49172706547, 's': 1.5})
+        for vm in (src, dst):
+            staged = next(c for c in vm.said if 'cd /snap/S' in c)
+            # the old files go, the snapshot's disk comes back (read-only), then the usual staging
+            self.assertLess(staged.index('rm -rf /data/S '), staged.index('mount -o noatime,ro'))
+            self.assertLess(staged.index('mount -o noatime,ro'), staged.index(hammer.STAGE))
+        self.assertTrue(any('10.0.0.3/32 trust' in c and 'summarize_wal = on' in c for c in src.said))
+        self.assertTrue(any('drop_caches' in c for c in dst.said))
+        self.assertLess(next(i for i, c in enumerate(src.said) if 'cd /snap/S' in c),
+                        next(i for i, c in enumerate(src.said) if 'pg_hba.conf' in c))
+
+    def test_session_restages_before_each_later_lane(self):
+        from contextlib import contextmanager
+        from unittest import mock
+
+        class FakeVM:
+            def __init__(self, ip):
+                self.ip = ip
+
+            def ssh(self, command, check=True, timeout=None):
+                if 'cd /snap/S' in command or 'xargs -0 -n 64 -P 8 cat' in command:
+                    return '1000 1.0 2.0\n'
+                return '0/3000028\n' if 'redo_lsn' in command else '1000\n'
+
+        order, cfg = [], config.load(self.CFG)
+
+        @contextmanager
+        def step(step_id):
+            order.append(step_id)
+            yield
+
+        lane = lambda cfg, h, src, dst, driver, lane, *rest: order.append(('ran', lane.get('page_mask'))) or {'t1': 1.0}
+        with mock.patch.object(hammer, '_snap_lane', side_effect=lane), \
+                mock.patch.object(hammer, '_restage', side_effect=lambda *a, **k: order.append('restaged') or {}), \
+                mock.patch.object(hammer, '_start'), mock.patch.object(hammer, '_stop'), \
+                mock.patch.object(hammer, 'cap_link'), \
+                mock.patch.object(hammer, 'measure_link', return_value={'to_dest': 1.0, 'from_dest': 1.0}):
+            facts = {'lanes': {}}
+            hammer._snap_session(cfg, cfg.hammerdb, FakeVM('10.0.0.2'), FakeVM('10.0.0.3'), None, None,
+                                 lambda m: None, step, SimpleNamespace(on=False), gcp, None, facts, [], None)
+        lanes = [x for x in order if x not in ('stage', 'prepare', 'preread')]
+        self.assertEqual(lanes, ['lane:pgdelta-inplace-off', ('ran', 'off'), 'restage:pgdelta-inplace-m1', 'restaged',
+                                 'lane:pgdelta-inplace-m1', ('ran', 'm1')])
+        self.assertEqual(set(facts['lanes']), {'pgdelta-inplace-off', 'pgdelta-inplace-m1'})
+
+
 class LocalSSD(unittest.TestCase):
     """The local SSD setup: the snapshot restores onto the data disk and is copied onto striped local SSDs."""
 
