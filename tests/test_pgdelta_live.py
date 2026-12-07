@@ -14,7 +14,10 @@ With PostgreSQL 17 binaries: a live refresh, in place and as a new copy,
 while a pgbench bank load writes (EXP-12's invariant, EXP-25's load); a
 disposable copy of the output recovers from its backup_label and holds a
 consistent state between pg_backup_start and pg_backup_stop, and amcheck
-finds nothing. A failed run leaves no slot and no session behind.
+finds nothing. A failed run leaves no slot and no session behind. With
+--page-mask m1 and a quiet source, the recovered copy equals the source page
+for page under PostgreSQL's own heap and btree masks (tests/pgdelta_oracle.py),
+also when the old copy had diverged.
 """
 import base64
 import io
@@ -33,7 +36,7 @@ import time
 import unittest
 from unittest import mock
 
-from pgdelta import datadir, live, protocol, sender, transport
+from pgdelta import datadir, live, pagemask, protocol, relkinds, sender, transport
 from pgdelta.datadir import select_live
 from pgdelta.errors import InvalidInput, PeerError, ProtocolError, TransferError, VerificationError
 from pgdelta.hashing import Hasher
@@ -43,6 +46,7 @@ from pgdelta.receiver import receipt_path
 from pgdelta.tree import HashPool, hash_stream
 
 from pgdelta_cluster import CONTROLDATA, PG_BIN, SKIP_REASON, available
+from pgdelta_oracle import compare
 from pgdelta_support import (PAGE, REPO_ROOT, Outcome, channel_pair, python_command, run_receiver_thread,
                              staging_dirs, subprocess_env, transfer, write_tree)
 from test_pgdelta_datadir import RESET, TREE, build_datadir, stub_controldata
@@ -1298,33 +1302,41 @@ class RealServerTests(unittest.TestCase):
         return result
 
     @classmethod
-    def ctl(cls, data, action, port=5432, check=True, mode='fast'):
+    def ctl(cls, data, action, port=5432, check=True, mode='fast', options=''):
         return cls.cmd([PG_BIN / 'pg_ctl', '-D', data, '-l', f'{data}.log', '-w', '-t', '60', '-m', mode, '-o',
-                        f"-p {port} -k {cls.sockets} -c listen_addresses='' -c fsync=off", action], check=check)
+                        f"-p {port} -k {cls.sockets} -c listen_addresses='' -c fsync=off {options}", action],
+                       check=check)
+
+    @property
+    def checksums(self):
+        return '--data-checksums' in self.INITDB_EXTRA
 
     @classmethod
     def sql(cls, statement, database='postgres', port=5432):
         return cls.cmd([PG_BIN / 'psql', '-h', cls.sockets, '-p', port, '-U', 't', '-d', database, '-qAtX',
                         '-v', 'ON_ERROR_STOP=1', '-c', statement]).stdout.strip()
 
-    def refresh(self, target, name, **extra_env):
-        """A live refresh while the load writes; its statistics."""
+    def refresh(self, target, name, load=True, **extra_env):
+        """A live refresh while the load writes (or, with load=False, while nothing does); its statistics."""
         stats_path = self.root / f'{name}.json'
-        load = subprocess.Popen(bank.pgbench_argv(PG_BIN / 'pgbench', self.scripts, clients=CLIENTS, scale=SCALE,
-                                                  seconds=300, seed=len(name), host=self.sockets, port=5432,
-                                                  user='t'), stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, env=self.env)
+        writer = None
+        if load:
+            writer = subprocess.Popen(bank.pgbench_argv(PG_BIN / 'pgbench', self.scripts, clients=CLIENTS,
+                                                        scale=SCALE, seconds=300, seed=len(name), host=self.sockets,
+                                                        port=5432, user='t'), stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, env=self.env)
         try:
-            time.sleep(1.0)
+            time.sleep(1.0 if load else 0)
             result = subprocess.run(python_command(
                 'local', '--source', self.source, '--source-kind', 'live', '--pg-controldata', CONTROLDATA,
                 '--pg-conn', f'host={self.sockets} port=5432 user=t dbname=postgres', *target,
                 '--stats-json', stats_path), capture_output=True, text=True, cwd=REPO_ROOT,
                 env=dict(subprocess_env(), **extra_env), timeout=300)
-            time.sleep(0.5)
+            time.sleep(0.5 if load else 0)
         finally:
-            load.send_signal(signal.SIGTERM)
-            load.wait(30)
+            if writer:
+                writer.send_signal(signal.SIGTERM)
+                writer.wait(30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(stats_path.read_text())
 
@@ -1390,6 +1402,123 @@ class RealServerTests(unittest.TestCase):
         self.assertEqual((mask['checksums'], received['checksums']['checked']), (False, False))
         self.assertGreater(stats['pages']['reused'], 0)
         self.check_copy(basis, stats, 'mask')
+
+    def oracle_refresh(self, basis, name, before):
+        """A --page-mask m1 refresh of `basis` in place from a quiet S, held to build step 5's page oracle
+        (tests/pgdelta_oracle.py). S runs without autovacuum, takes a short bank load that ends before the run, and
+        nothing writes to it during or after the run. A disposable copy of the output recovers (without autovacuum)
+        and stops; S stops cleanly; then every heap and btree page of the recovered copy must equal S's under
+        PostgreSQL's heap_mask and btree_mask, and `before` (B as it was) must not: the oracle sees what the run
+        changed. With data checksums the recovered copy must pass pg_checksums. Then S runs as before and check_copy
+        judges the output. Returns the run's statistics, the oracle's result and the recovered copy."""
+        recovered = self.root / f'{name}-recovered'
+        self.ctl(self.source, 'restart', options='-c autovacuum=off')
+        try:
+            self.cmd(bank.pgbench_argv(PG_BIN / 'pgbench', self.scripts, clients=CLIENTS, scale=SCALE, seconds=3,
+                                       seed=len(name) + 100, host=self.sockets, port=5432, user='t'))
+            self.assertEqual(self.eventually("SELECT count(*) FROM pg_stat_activity WHERE datname = 'bank'", '0'),
+                             '0')
+            kinds = relkinds.read(f'host={self.sockets} port=5432 user=t dbname=postgres', PG_BIN / 'psql')
+            stats = self.refresh(['--basis', basis, '--in-place', '--page-mask', 'm1'], name, load=False)
+            shutil.copytree(basis, recovered)
+            self.ctl(recovered, 'start', port=5433, options='-c autovacuum=off')
+            self.ctl(recovered, 'stop', port=5433)
+            self.assertIn(f'completed backup recovery with redo LSN {stats["live"]["start_lsn"]} and end LSN '
+                          f'{stats["live"]["stop_lsn"]}', Path(f'{recovered}.log').read_text())
+            self.ctl(self.source, 'stop')
+            result, power = compare(recovered, self.source, kinds), compare(before, self.source, kinds)
+        finally:
+            self.ctl(self.source, 'stop', check=False)
+            self.ctl(self.source, 'start')
+        self.assertEqual((result['differing'], result['missing'], result['sizes']), ([], [], []))
+        self.assertGreater(result['files'], 0)
+        self.assertTrue(power['differing'] or power['sizes'] or power['missing'])
+        if self.checksums:
+            verified = self.cmd([PG_BIN / 'pg_checksums', '--check', '-D', recovered], check=False)
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.check_copy(basis, stats, name)
+        return stats, result, recovered
+
+    def test_page_mask_refresh_equals_the_source_under_postgresql_s_masks(self):
+        """Build step 5's oracle: a page of B that differs from S's only in a field M1 masks (PD_PAGE_FULL, with its
+        checksum made right when the cluster has checksums) is kept, and the recovered copy still equals S page for
+        page under PostgreSQL's own masks."""
+        basis = self.root / 'B-oracle'
+        shutil.copytree(self.stale, basis)
+        relpath = self.sql("SELECT pg_relation_filepath('static_rows')", 'bank')
+        data = bytearray((basis / relpath).read_bytes())
+        page = 3 * PAGE
+        flags = struct.unpack_from('<H', data, page + 10)[0]
+        self.assertFalse(flags & pagemask.PD_PAGE_FULL)
+        struct.pack_into('<H', data, page + 10, flags | pagemask.PD_PAGE_FULL)
+        if self.checksums:
+            struct.pack_into('<H', data, page + 8, pagemask.page_checksum(bytes(data[page:page + PAGE]), 3))
+        (basis / relpath).write_bytes(data)
+        stats, result, recovered = self.oracle_refresh(basis, 'oracle', self.stale)
+        kept = (recovered / relpath).read_bytes()[page:page + PAGE]
+        self.assertEqual(kept, bytes(data[page:page + PAGE]))  # B's page, kept, untouched by recovery
+        self.assertGreaterEqual(result['kept'], 1)
+        self.assertEqual(stats['receiver']['page_mask']['checksums']['pages_failed'], 0)
+
+    def test_page_mask_refresh_of_a_diverged_copy_sends_the_opposite_outcome_hints(self):
+        """Negative control (a), M1's part: B is a standby of S promoted while a transaction T that inserted rows was
+        open, so on B T aborted and a read gave its tuples HEAP_XMIN_INVALID; B then took a bank load of its own (its
+        history leaves S's at the split, over the same LSNs); T commits on S. Under M2 B's page would equal S's (only
+        outcome hints differ) and the copy would lose T's rows; M1 must send it, so the copy shows T's rows and
+        equals S under PostgreSQL's masks. (PostgreSQL's masks hide hints, so the oracle alone can't see this.)"""
+        basis, before = self.root / 'B-split', self.root / 'B-split-before'
+        self.sql('CREATE TABLE split_rows (g int) WITH (autovacuum_enabled = off)', 'bank')
+        open_transaction = subprocess.Popen([str(PG_BIN / 'psql'), '-h', str(self.sockets), '-p', '5432', '-U', 't',
+                                             '-d', 'bank', '-qAtX', '-v', 'ON_ERROR_STOP=1'], stdin=subprocess.PIPE,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                            env=self.env)
+        self.addCleanup(open_transaction.kill)
+        open_transaction.stdin.write('BEGIN;\nINSERT INTO split_rows SELECT g FROM generate_series(1, 100) g;\n')
+        open_transaction.stdin.flush()
+        self.assertEqual(self.eventually("SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction'",
+                                         '1'), '1')
+        self.cmd([PG_BIN / 'pg_basebackup', '-D', basis, '-R', '-X', 'stream', '-c', 'fast', '-h', self.sockets,
+                  '-p', 5432, '-U', 't'])
+        self.ctl(basis, 'start', port=5433, options='-c autovacuum=off')
+        try:
+            self.cmd([PG_BIN / 'pg_ctl', 'promote', '-D', basis, '-w', '-t', '60'])
+            self.assertEqual(self.sql('SELECT count(*) FROM split_rows', 'bank', port=5433), '0')  # T aborted here
+            self.cmd(bank.pgbench_argv(PG_BIN / 'pgbench', self.scripts, clients=CLIENTS, scale=SCALE, seconds=3,
+                                       seed=7, host=self.sockets, port=5433, user='t'))
+        finally:
+            self.ctl(basis, 'stop', port=5433)
+        open_transaction.stdin.write('COMMIT;\n')
+        open_transaction.stdin.close()
+        self.assertEqual(open_transaction.wait(30), 0)
+        self.assertEqual(self.sql('SELECT count(*) FROM split_rows', 'bank'), '100')  # T committed on S
+        relpath = self.sql("SELECT pg_relation_filepath('split_rows')", 'bank')
+        shutil.copytree(basis, before)
+        stats, _, recovered = self.oracle_refresh(basis, 'split', before)
+        old, new = (before / relpath).read_bytes()[:PAGE], (recovered / relpath).read_bytes()[:PAGE]
+        self.assertEqual(self.xmin_hints(old), [pagemask.HEAP_XMIN_INVALID] * 100)
+        self.assertNotIn(pagemask.HEAP_XMIN_INVALID, self.xmin_hints(new))
+        self.assertEqual(len(self.xmin_hints(new)), 100)
+        self.assertEqual(pagemask.mask(old, pagemask.HEAP, pagemask.M2), pagemask.mask(new, pagemask.HEAP, pagemask.M2))
+        self.assertNotEqual(pagemask.mask(old, pagemask.HEAP, pagemask.M1),
+                            pagemask.mask(new, pagemask.HEAP, pagemask.M1))
+        self.assertGreater(stats['pages']['reused'], 0)
+        self.ctl(recovered, 'start', port=5433, options='-c autovacuum=off')
+        try:
+            self.assertEqual(self.sql('SELECT count(*) FROM split_rows', 'bank', port=5433), '100')
+        finally:
+            self.ctl(recovered, 'stop', port=5433)
+
+    @staticmethod
+    def xmin_hints(page):
+        """Each normal tuple's xmin hint bits (HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID, both or none) on a heap page."""
+        lower = struct.unpack_from('<H', page, 12)[0]
+        hints = []
+        for at in range(24, lower, 4):
+            word = struct.unpack_from('<I', page, at)[0]
+            if (word >> 15) & 3 == pagemask.LP_NORMAL:
+                infomask = struct.unpack_from('<H', page, (word & 0x7FFF) + 20)[0]
+                hints.append(infomask & (pagemask.HEAP_XMIN_COMMITTED | pagemask.HEAP_XMIN_INVALID))
+        return hints
 
     def test_new_copy_under_load_recovers_to_a_consistent_state(self):
         basis, output = self.root / 'B-new', self.root / 'O-new'
@@ -1479,7 +1608,8 @@ class RealServerTests(unittest.TestCase):
 
 class ChecksummedServerTests(RealServerTests):
     """The same primary with data checksums (build step 4): --page-mask m1 checks B's masked pages as it hashes them,
-    and a page of B whose masked field rotted is sent, so the copy passes pg_checksums (negative control (b))."""
+    and a page of B whose masked field rotted is sent, so the copy passes pg_checksums (negative control (b)); and
+    the page oracle's test (build step 5) runs here too."""
     INITDB_EXTRA = ('--data-checksums',)
 
     def test_page_mask_sends_a_page_of_b_that_fails_its_checksum(self):
@@ -1501,8 +1631,9 @@ class ChecksummedServerTests(RealServerTests):
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
 
-for _name in [name for name in vars(RealServerTests) if name.startswith('test_')]:
-    setattr(ChecksummedServerTests, _name, None)  # only the test above runs on the checksummed primary
+BOTH_PRIMARIES = {'test_page_mask_refresh_equals_the_source_under_postgresql_s_masks'}
+for _name in [name for name in vars(RealServerTests) if name.startswith('test_') and name not in BOTH_PRIMARIES]:
+    setattr(ChecksummedServerTests, _name, None)  # only the tests above and the oracle's run on the checksummed one
 
 
 if __name__ == '__main__':

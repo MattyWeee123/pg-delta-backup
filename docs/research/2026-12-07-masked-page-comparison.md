@@ -163,6 +163,34 @@ M2 when provable, else M1) until a held-out session (rule 15).
      hints are set on it, and the transaction commits on the source. The check must refuse M2, and the copy must
      pass the oracle with M1.
    - Negative control (b): a flipped hint bit on a checksummed copy must be fetched.
+   - Built December 7 (owner's yes):
+     - **The oracle:** tests/pgdelta_oracle.py is PostgreSQL 17's heap_mask and btree_mask, ported. Its compare()
+       checks every heap and btree main-fork page of a copy against its source's.
+     - **Oracle unit tests** (tests/test_pgdelta_oracle.py):
+       - Each field is masked or not, as in PostgreSQL.
+       - Every single-bit flip at every byte of a heap page and a btree leaf page that M1 or M2 calls equal,
+         PostgreSQL's masks call equal too. The one exception is btree item padding, which real index tuples never
+         have.
+       - Mutations caught: masking the whole page, masking too few infomask bits, dropping BTP_SPLIT_END.
+     - **Real server** (tests/test_pgdelta_live.py):
+       - The source runs quiet: no autovacuum, and a short bank load that ends before the run.
+       - A masked refresh keeps a page of B that differs from S's only in PD_PAGE_FULL.
+       - The recovered copy equals S page for page under PostgreSQL's masks, and passes check_copy. This also holds
+         on a checksummed cluster, where the copy passes pg_checksums.
+       - Power checks: B before the run fails the oracle, and so does a mask that calls every heap page equal.
+     - **Negative control (a), M1's part:**
+       - The setup: B is a standby made with pg_basebackup -R and promoted while a transaction T that inserted 100
+         rows was open. On B, T aborted, and a read gave its tuples HEAP_XMIN_INVALID. B then took its own bank load.
+         T committed on S.
+       - B's page equals S's under M2 and differs under M1. With m1 the page is sent, and the copy shows T's 100 rows
+         and passes the oracle.
+       - Refusing M2 here waits for step 3.
+     - **Found:** this control's power check makes M1 mask the outcome hints, as M2 does.
+       - B's page was kept, and the copy lost T's rows.
+       - The oracle, pg_amcheck --heapallindexed and the bank judge all passed. Only the direct check of the tuples'
+         hint bits and the row count failed.
+       - So no page-level gate can vouch for M2. Its safety rests on step 3's history check, and step 3 needs a
+         direct check like this one.
 6. **Local scale model (rule 13):** the local TPROC-C 7% run (20 warehouses), mask off against on. Measure pages
    sent, hashing CPU, and the gates.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
