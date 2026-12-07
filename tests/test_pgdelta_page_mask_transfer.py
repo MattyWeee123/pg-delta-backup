@@ -136,8 +136,10 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual({key: stats['page_mask'][key] for key in ('level', 'files', 'heap_files',
                                                                           'btree_files')},
                                  {'level': 1, 'files': 3, 'heap_files': 2, 'btree_files': 1})
-                self.assertEqual(outcome.receiver['page_mask'],
+                self.assertEqual({key: outcome.receiver['page_mask'][key] for key in ('level', 'files', 'heap_files',
+                                                                                     'btree_files')},
                                  {'level': 1, 'files': 3, 'heap_files': 2, 'btree_files': 1})
+                self.assertFalse(outcome.receiver['page_mask']['checksums']['checked'])
                 self.check_output(output, KEPT_M1)
                 # Every kept page is S's page in the canonical form.
                 for path, index in KEPT_M1:
@@ -195,6 +197,110 @@ class HashingTests(unittest.TestCase):
         self.assertNotEqual(whole.digest, plain.digest)
 
 
+BPS = 16  # blocks per segment in these tests: the .1 segment's first page is block 16
+
+
+def with_sum(page, blkno):
+    page = bytearray(page)
+    struct.pack_into('<H', page, 8, pagemask.page_checksum(page, blkno))
+    return page
+
+
+def checksummed_trees():
+    """S and B with valid checksums (B's for its own bytes, as a standby writes them), except where B rotted.
+
+    Kept under m1 with the check: heap 0 (t_cid), segment 0 (t_cid, block 16), btree 1 (cycle id), heap 11 (a new
+    page, all zeros). Sent: heap 5 and btree 2 (a masked field rotted: the checksum fails), segment 1 (summed as
+    block 1, as if the segment were ignored), heap 9 (the LSN)."""
+    heap = [with_sum(p, i) for i, p in enumerate(pages(heap_base, 11))] + [bytearray(PAGE)]
+    segment = [with_sum(p, BPS + i) for i, p in enumerate(pages(heap_base, 4))]
+    btree = [with_sum(p, i) for i, p in enumerate(pages(leaf_base, 4))]
+    resum = lambda blkno: lambda p: struct.pack_into('<H', p, 8, pagemask.page_checksum(p, blkno))
+    source = {HEAP_PATH: heap, SEGMENT_PATH: segment, BTREE_PATH: btree}
+    basis = {HEAP_PATH: change(change(change(heap, 0, t_cid, resum(0)), 5, unused), 9, lsn, resum(9)),
+             SEGMENT_PATH: change(change(segment, 0, t_cid, resum(BPS)), 1, t_cid, resum(1)),
+             BTREE_PATH: change(change(btree, 1, cycle_id, resum(1)), 2,
+                                lambda p: xor16(p, PAGE - 16 + 12, pagemask.BTP_SPLIT_END))}
+    join = lambda files: {path: b''.join(bytes(p) for p in page_list) for path, page_list in files.items()}
+    return join(source), join(basis)
+
+
+CHECKSUM_IDENTITY = {'data_checksum_version': 1, 'blocks_per_segment': BPS}
+FAILED = [[HEAP_PATH, 5], [SEGMENT_PATH, 1], [BTREE_PATH, 2]]
+KEPT_CHECKED = {(HEAP_PATH, 0), (SEGMENT_PATH, 0), (BTREE_PATH, 1)}
+KEPT_UNCHECKED = KEPT_CHECKED | {(HEAP_PATH, 5), (SEGMENT_PATH, 1), (BTREE_PATH, 2)}
+
+
+class ChecksumTransferTests(TransferTests):
+    """Build step 4: where the source has data checksums, a page of B that fails its checksum is sent even where
+    the mask would keep it (negative control (b)); without checksums such a page is kept, as M1 allows."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source_files, self.basis_files = checksummed_trees()
+        self.source = write_tree(self.root / 'S', self.source_files)
+        self.basis = write_tree(self.root / 'B', self.basis_files)
+
+    def test_off_sends_every_differing_page(self):
+        outcome, output = self.run_transfer('O-off', source_identity=CHECKSUM_IDENTITY)
+        self.assertEqual(outcome.sender['pages']['sent'], 7)
+        self.check_output(output, set())
+
+    def test_m1_keeps_pages_that_differ_only_in_hint_fields(self):
+        for jobs, backend in ((1, 'thread'), (2, 'process')):
+            with self.subTest(jobs=jobs, backend=backend):
+                outcome, output = self.run_transfer(
+                    f'O-checked-{backend}', page_mask=M1, relation_kinds=KINDS, source_identity=CHECKSUM_IDENTITY,
+                    jobs=jobs, hash_backend=backend, receiver_jobs=jobs, receiver_options={'hash_backend': backend})
+                self.assertEqual(outcome.sender['pages']['sent'], 4)
+                self.assertTrue(outcome.sender['page_mask']['checksums'])
+                checks = outcome.receiver['page_mask']['checksums']
+                self.assertEqual((checks['checked'], checks['reason'], checks['pages_failed']), (True, None, 3))
+                self.assertEqual(sorted(checks['first_failures']), sorted(FAILED))
+                self.check_output(output, KEPT_CHECKED)
+                for path, data in self.source_files.items():
+                    written = (output / path).read_bytes()
+                    first = relkinds.segment(path) * BPS
+                    self.assertEqual(pagemask.checksum_failures(written, first), [], path)
+
+    def test_without_checksums_m1_keeps_a_rotted_masked_field(self):
+        outcome, output = self.run_transfer('O-unchecked', page_mask=M1, relation_kinds=KINDS)
+        self.assertEqual(outcome.sender['pages']['sent'], 1)
+        self.assertFalse(outcome.sender['page_mask']['checksums'])
+        self.assertEqual(outcome.receiver['page_mask']['checksums'],
+                         {'checked': False, 'reason': 'the source has no data checksums', 'pages_failed': 0,
+                          'first_failures': []})
+        self.check_output(output, KEPT_UNCHECKED)
+
+    test_refusals = None
+
+
+class CheckedHashingTests(unittest.TestCase):
+    def test_a_failing_page_gets_a_poisoned_leaf_on_every_path(self):
+        source, basis = checksummed_trees()
+        data = basis[HEAP_PATH]
+        hasher = Hasher(KEY)
+        checked, plain = (HEAP, M1, 0), (HEAP, M1)
+        with tempfile.TemporaryDirectory() as temp:
+            path = write_tree(temp, {'f': data}) / 'f'
+            serial = hash_file(path, None, PAGE, 4, hasher=hasher, mask=checked)
+            with HashPool(2, backend='process', key=KEY) as pool:
+                pooled = hash_file(path, None, PAGE, 4, hasher=hasher, pool=pool, mask=checked)
+            unchecked = hash_file(path, None, PAGE, 4, hasher=hasher, mask=plain)
+        streamed = hash_stream(io.BytesIO(data), hasher, PAGE, 4, mask=checked)
+        self.assertEqual(serial, pooled)
+        self.assertEqual(serial, streamed)
+        self.assertEqual(serial.failed, (5,))
+        self.assertEqual(unchecked.failed, ())
+        for page in range(12):
+            expected = unchecked.leaf(page) if page != 5 else pagemask.poison(unchecked.leaf(page))
+            self.assertEqual(serial.leaf(page), expected, page)
+        # Offset by its segment's first block, the same file passes nowhere: every non-new page is summed wrong.
+        self.assertEqual(len(hash_stream(io.BytesIO(data), hasher, PAGE, 4, mask=(HEAP, M1, BPS)).failed), 11)
+
+
 class KindsTests(unittest.TestCase):
     def test_kind_of(self):
         kinds = relkinds.RelationKinds({'base/5/16384': HEAP, 'global/1262': HEAP, 'base/5/2662': BTREE})
@@ -214,24 +320,37 @@ class KindsTests(unittest.TestCase):
 
 
 class HelloTests(unittest.TestCase):
-    def test_parse(self):
-        self.assertEqual(receiver.parse_page_mask({'level': 1, 'files': [[0, HEAP], [3, BTREE]]}, 4, PAGE),
-                         (1, {0: (HEAP, 1), 3: (BTREE, 1)}))
-        self.assertEqual(receiver.parse_page_mask({'level': 1, 'files': []}, 0, PAGE), (1, {}))
-        for value, files, block in (({'level': 2, 'files': []}, 1, PAGE),
-                                    ({'level': True, 'files': []}, 1, PAGE),
-                                    ({'level': 1, 'files': []}, 1, 4096),
-                                    ({'level': 1}, 1, PAGE),
-                                    ({'level': 1, 'files': [], 'x': 1}, 1, PAGE),
-                                    ({'level': 1, 'files': [[1, HEAP]]}, 1, PAGE),
-                                    ({'level': 1, 'files': [[0, NONE]]}, 1, PAGE),
-                                    ({'level': 1, 'files': [[0, 3]]}, 1, PAGE),
-                                    ({'level': 1, 'files': [[0, HEAP], [0, BTREE]]}, 1, PAGE),
-                                    ({'level': 1, 'files': [[0]]}, 1, PAGE),
-                                    ([1], 1, PAGE)):
-            with self.subTest(value=value, block=block), self.assertRaises(ProtocolError):
-                receiver.parse_page_mask(value, files, block)
+    PATHS = ['base/5/16384', 'base/5/16384_fsm', 'base/5/16385.2', 'global/1262']
 
+    def test_parse(self):
+        parse = receiver.parse_page_mask
+        self.assertEqual(parse({'level': 1, 'files': [[0, HEAP], [3, BTREE]], 'checksums': None}, self.PATHS, PAGE),
+                         (1, None, {0: (HEAP, 1), 3: (BTREE, 1)}))
+        self.assertEqual(parse({'level': 1, 'files': [[0, HEAP], [2, BTREE], [3, HEAP]],
+                                'checksums': {'blocks_per_segment': 100}}, self.PATHS, PAGE),
+                         (1, 100, {0: (HEAP, 1, 0), 2: (BTREE, 1, 200), 3: (HEAP, 1, 0)}))
+        self.assertEqual(parse({'level': 1, 'files': [], 'checksums': None}, [], PAGE), (1, None, {}))
+        none = {'checksums': None}
+        for value, block in (({'level': 2, 'files': [], **none}, PAGE),
+                             ({'level': True, 'files': [], **none}, PAGE),
+                             ({'level': 1, 'files': [], **none}, 4096),
+                             ({'level': 1, 'files': []}, PAGE),
+                             ({'level': 1, **none}, PAGE),
+                             ({'level': 1, 'files': [], 'x': 1, **none}, PAGE),
+                             ({'level': 1, 'files': [[4, HEAP]], **none}, PAGE),
+                             ({'level': 1, 'files': [[0, NONE]], **none}, PAGE),
+                             ({'level': 1, 'files': [[0, 3]], **none}, PAGE),
+                             ({'level': 1, 'files': [[0, HEAP], [0, BTREE]], **none}, PAGE),
+                             ({'level': 1, 'files': [[0]], **none}, PAGE),
+                             ({'level': 1, 'files': [], 'checksums': {'blocks_per_segment': 0}}, PAGE),
+                             ({'level': 1, 'files': [], 'checksums': {'blocks_per_segment': True}}, PAGE),
+                             ({'level': 1, 'files': [], 'checksums': {}}, PAGE),
+                             ({'level': 1, 'files': [], 'checksums': 1}, PAGE),
+                             # with checksums, a masked file must be a relation's main fork (its first block)
+                             ({'level': 1, 'files': [[1, HEAP]], 'checksums': {'blocks_per_segment': 9}}, PAGE),
+                             ([1], PAGE)):
+            with self.subTest(value=value, block=block), self.assertRaises(ProtocolError):
+                parse(value, self.PATHS, block)
 
 if __name__ == '__main__':
     unittest.main()

@@ -147,6 +147,14 @@ M2 when provable, else M1) until a held-out session (rule 15).
    - The decision (M1 or M2, and why) is logged and reported in the run's result.
 4. **Destination checksum check.** While hashing, the receiver runs pgd_page_checksum on each page and forces a
    mismatch for any page that fails, so it is fetched. Its CPU cost is measured in step 6.
+   - Built December 7 (owner's yes): when the source's pg_control reports data checksums, HELLO's page_mask carries
+     the blocks per segment, and the receiver checks every page of B's masked files (a new page passes) in the same
+     pass that hashes it (one native call per run; pagemask.page_checksum is the Python reference). A page that
+     fails gets its digest with every byte flipped, which cannot equal S's digest of the page the mask would keep,
+     so S's page is sent; the receiver's statistics count and name the failures. Without checksums nothing is
+     checked, as M1 allows. Tests: synthetic rotted pages (a masked field, a wrong segment offset) sent and the
+     copy's checksums valid; a real checksummed cluster where one rotted page of B is sent and the copy passes
+     pg_amcheck and pg_checksums (and without the forced send pg_amcheck fails: the power check).
 5. **Correctness gates and negative controls.**
    - The bench's TPC-C consistency check and pg_amcheck stay on after every run.
    - New oracle test: after recovery, every page of the copy must equal the source's (stopped at the same point)

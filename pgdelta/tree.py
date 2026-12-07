@@ -56,6 +56,7 @@ import struct
 import threading
 import time
 
+from pgdelta import pagemask
 from pgdelta.errors import TransferError
 from pgdelta.hashing import BLOCK, DEFAULT_ALGORITHM, DIGEST_SIZE, NODE_BLOCKS, Hasher
 
@@ -434,6 +435,9 @@ class FileTree:
     digest: bytes
     node_blob: bytes
     leaf_blob: bytes = b''
+    # --page-mask's checksum check (a mask with a first block number): the pages whose checksum failed, whose leaf
+    # digests were poisoned so that they are sent (pgdelta.pagemask.checksum_failures).
+    failed: tuple = ()
 
     @property
     def page_count(self):
@@ -500,15 +504,38 @@ def _piece_bytes(block):
     return block * max(1, READ_BYTES // block)
 
 
+def _leaves(hasher, data, block, mask, offset):
+    """(leaf digests of `data`, at `offset` in its file, failed pages) for Hasher.leaves with `mask`.
+
+    A mask is (kind, level), or (kind, level, first block number of the
+    file) to check B's pages too (--page-mask's checksum check): a page that
+    fails it gets a poisoned digest (pgdelta.pagemask.poison), and its page
+    number in the file is returned among the failed ones.
+    """
+    if mask is None or len(mask) == 2:
+        return hasher.leaves(data, block, mask), ()
+    digests = hasher.leaves(data, block, mask[:2])
+    bad = pagemask.checksum_failures(data, mask[2] + offset // block)
+    if not bad:
+        return digests, ()
+    out = bytearray(digests)
+    for index in bad:
+        out[index * DIGEST_SIZE:(index + 1) * DIGEST_SIZE] = pagemask.poison(
+            out[index * DIGEST_SIZE:(index + 1) * DIGEST_SIZE])
+    first = offset // block
+    return bytes(out), tuple(first + index for index in bad)
+
+
 def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=True, mask=None):
     view = memoryview(bytearray(_piece_bytes(block)))
     leaves_per_node = node_blocks * DIGEST_SIZE
     nodes, leaves, pending = bytearray(), bytearray(), bytearray()
-    size = 0
+    size, failed = 0, []
     while True:
         filled = _read_full(stream, view)
+        digests, bad = _leaves(hasher, view[:filled], block, mask, size)
+        failed += bad
         size += filled
-        digests = hasher.leaves(view[:filled], block, mask)
         for offset in range(0, len(digests), DIGEST_SIZE):
             pending += digests[offset:offset + DIGEST_SIZE]
             if len(pending) == leaves_per_node:
@@ -523,7 +550,7 @@ def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_le
         if keep_leaves:
             leaves += pending
     nodes = bytes(nodes)
-    return FileTree(size, block, node_blocks, hasher.file(size, nodes), nodes, bytes(leaves))
+    return FileTree(size, block, node_blocks, hasher.file(size, nodes), nodes, bytes(leaves), tuple(failed))
 
 
 def _file_size(fd):
@@ -555,16 +582,21 @@ def _read_span(fd, length, offset):
 
 
 def _hash_node(fd, size, hasher, block, node_blocks, keep_leaves, mask, node):
-    """(node digest, leaf digests or b'') of one node of a file of `size` bytes; `mask` as Hasher.leaves'."""
+    """(node digest, leaf digests or b'') of one node of a file of `size` bytes; `mask` as _leaves'. With a mask
+    that checks B's pages, (node digest, leaf digests or b'', the pages that failed)."""
     offset = node * block * node_blocks
     end = min(offset + block * node_blocks, size)
     piece = _piece_bytes(block)
-    parts = []
+    parts, failed = [], ()
     while offset < end:
         length = min(piece, end - offset)
-        parts.append(hasher.leaves(_read_span(fd, length, offset), block, mask))
+        digests, bad = _leaves(hasher, _read_span(fd, length, offset), block, mask, offset)
+        parts.append(digests)
+        failed += bad
         offset += length
     leaves = b''.join(parts)
+    if mask is not None and len(mask) > 2:
+        return hasher.node(leaves), leaves if keep_leaves else b'', failed
     return hasher.node(leaves), leaves if keep_leaves else b''
 
 
@@ -605,9 +637,10 @@ def hash_file(path, key, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=Tr
         except _SizeChanged:
             with open(fd, 'rb', buffering=0, closefd=False) as stream:
                 return hash_stream(stream, hasher, block, node_blocks, keep_leaves=keep_leaves, mask=mask)
-        nodes = b''.join([digest for digest, _ in parts])
-        leaves = b''.join([blob for _, blob in parts])
-        return FileTree(size, block, node_blocks, hasher.file(size, nodes), nodes, leaves)
+        nodes = b''.join([part[0] for part in parts])
+        leaves = b''.join([part[1] for part in parts])
+        failed = tuple(page for part in parts if len(part) > 2 for page in part[2])
+        return FileTree(size, block, node_blocks, hasher.file(size, nodes), nodes, leaves, failed)
     finally:
         os.close(fd)
 

@@ -328,5 +328,49 @@ class Digests(unittest.TestCase):
         self.assertEqual(with_native, without)
 
 
+class ChecksumTests(unittest.TestCase):
+    """Build step 4: the Python reference of PostgreSQL's page checksum is the C core's, and checksum_failures finds
+    the same pages either way (a new page passes)."""
+
+    def test_the_reference_is_the_c_cores_checksum(self):
+        library = _library()
+        rng = random.Random(20261207)
+        for _ in range(300):
+            page = bytes(rng.getrandbits(8) for _ in range(PAGE)) if rng.random() < 0.2 else bytes(heap_base())
+            blkno = rng.getrandbits(32)
+            self.assertEqual(pagemask.page_checksum(page, blkno), library.pgd_page_checksum(page, blkno))
+
+    def test_failures_native_and_python(self):
+        _library()
+        good = [with_sum(heap_base(), 40 + i) for i in range(4)]
+        rotted = bytearray(good[2])
+        rotted[struct.unpack_from('<H', rotted, 12)[0] + 1] ^= 0x10  # unused space: M1 ignores it, the checksum not
+        new = bytes(PAGE)
+        data = good[0] + good[1] + bytes(rotted) + good[3] + new + b'tail'
+        with_native = pagemask.checksum_failures(data, 40)
+        os.environ[native.DISABLE_ENV] = '1'
+        native._loaded = False
+        try:
+            without = pagemask.checksum_failures(data, 40)
+        finally:
+            del os.environ[native.DISABLE_ENV]
+            native._loaded = False
+        self.assertEqual((with_native, without), ([2], [2]))
+        self.assertEqual(len(pagemask.checksum_failures(data, 41)), 4)  # the block number counts; the new page not
+        self.assertEqual(pagemask.checksum_failures(b'short', 0), [])
+
+    def test_poison_differs_in_every_byte(self):
+        digest = bytes(range(16))
+        self.assertTrue(all(a != b for a, b in zip(digest, pagemask.poison(digest))))
+        self.assertEqual(pagemask.poison(pagemask.poison(digest)), digest)
+
+
+def with_sum(page, blkno):
+    """`page` with its valid checksum for block `blkno`."""
+    page = bytearray(page)
+    struct.pack_into('<H', page, 8, pagemask.page_checksum(page, blkno))
+    return bytes(page)
+
+
 if __name__ == '__main__':
     unittest.main()

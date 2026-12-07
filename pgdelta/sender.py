@@ -801,7 +801,8 @@ class _Sender:
                 if kind != pagemask.NONE:
                     self.masks[index] = (kind, self.page_mask)
             hello['page_mask'] = {'level': self.page_mask,
-                                  'files': [[index, kind] for index, (kind, _) in sorted(self.masks.items())]}
+                                  'files': [[index, kind] for index, (kind, _) in sorted(self.masks.items())],
+                                  'checksums': self._mask_checksums()}
         self._send_json(protocol.HELLO, hello)
         accept = self.inbox.wait(lambda: self.inbox.accept, 'ACCEPT', 'accept')
         if offered is not None:
@@ -1617,10 +1618,18 @@ class _Sender:
             **({'page_mask': self._page_mask_summary()} if self.page_mask is not None else {}),
         }
 
+    def _mask_checksums(self):
+        """HELLO page_mask's checksums: where the source has data checksums, the receiver checks each masked page of B
+        as it hashes it, and gives one that fails a digest that makes this end send S's page (build step 4)."""
+        identity = self.identity or {}
+        if not identity.get('data_checksum_version'):
+            return None
+        return {'blocks_per_segment': identity.get('blocks_per_segment') or RELSEG_BLOCKS}
+
     def _page_mask_summary(self):
         kinds = [kind for kind, _ in self.masks.values()]
         return {'level': self.page_mask, 'files': len(kinds), 'heap_files': kinds.count(pagemask.HEAP),
-                'btree_files': kinds.count(pagemask.BTREE),
+                'btree_files': kinds.count(pagemask.BTREE), 'checksums': self._mask_checksums() is not None,
                 'catalog': None if self.relation_kinds is None else self.relation_kinds.summary()}
 
 
@@ -1666,8 +1675,9 @@ def run_sender(channel, source, *, identity=None, block=None, node_blocks=NODE_B
     `page_mask` (pgdelta.pagemask.M1; None: off) has both ends compare heap and btree pages in their canonical forms,
     so a page of B that differs from S's only in hint fields is kept, not sent (docs/research/
     2026-12-07-masked-page-comparison.md). The kinds come from a live source's catalog (pgdelta.relkinds) unless
-    `relation_kinds` (a pgdelta.relkinds.RelationKinds) is given. A kept page keeps B's bytes, checksum included;
-    checking that checksum is build step 4, not built yet.
+    `relation_kinds` (a pgdelta.relkinds.RelationKinds) is given. A kept page keeps B's bytes, checksum included:
+    where the source has data checksums (its identity's data_checksum_version), the receiver checks each masked page
+    of B as it hashes it, and a page that fails is sent.
     """
     session = _Sender(channel, source, identity, block, node_blocks, high_churn_node_fraction,
                       window, key, jobs, hash_backend, source_kind, pg_controldata, busy_inflight_bytes,

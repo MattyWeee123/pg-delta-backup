@@ -1258,6 +1258,7 @@ CLIENTS, SCALE = 4, 1
                      SKIP_REASON)
 class RealServerTests(unittest.TestCase):
     """A primary with EXP-25's bank load; B, a copy of it taken stopped before the load ran."""
+    INITDB_EXTRA = ()  # ChecksummedServerTests: --data-checksums
 
     @classmethod
     def setUpClass(cls):
@@ -1266,13 +1267,17 @@ class RealServerTests(unittest.TestCase):
         cls.sockets = Path(tempfile.mkdtemp(prefix='pgl'))  # Unix socket paths are short
         cls.source, cls.stale = cls.root / 'S', cls.root / 'stale'
         cls.env = dict(os.environ, LC_ALL='C', LANG='C')
-        cls.cmd([PG_BIN / 'initdb', '-D', cls.source, '-U', 't', '-A', 'trust', '--no-sync'])
+        cls.cmd([PG_BIN / 'initdb', '-D', cls.source, '-U', 't', '-A', 'trust', '--no-sync', *cls.INITDB_EXTRA])
         cls.ctl(cls.source, 'start')
         cls.sql('CREATE DATABASE bank')
         cls.cmd([PG_BIN / 'pgbench', '-i', '-q', '-s', SCALE, '-h', cls.sockets, '-p', 5432, '-U', 't', 'bank'])
         for statement in bank.setup_statements(CLIENTS):
             cls.sql(statement, 'bank')
         cls.sql('CREATE UNLOGGED TABLE scratch_unlogged AS SELECT g FROM generate_series(1, 1000) g', 'bank')
+        # A table the load never touches (autovacuum off, vacuumed now): its pages are the same in S and B.
+        cls.sql("CREATE TABLE static_rows WITH (autovacuum_enabled = off) AS "
+                "SELECT g, repeat('x', 60) AS pad FROM generate_series(1, 20000) g", 'bank')
+        cls.sql('VACUUM static_rows', 'bank')
         cls.ctl(cls.source, 'stop')
         shutil.copytree(cls.source, cls.stale)
         cls.ctl(cls.source, 'start')
@@ -1378,9 +1383,11 @@ class RealServerTests(unittest.TestCase):
         self.assertGreater(mask['btree_files'], 0)
         self.assertEqual(mask['files'], mask['heap_files'] + mask['btree_files'])
         self.assertEqual(sorted(db['name'] for db in mask['catalog']['databases']), ['bank', 'postgres', 'template1'])
-        self.assertEqual(stats['receiver']['page_mask'], {'level': 1, 'files': mask['files'],
-                                                          'heap_files': mask['heap_files'],
-                                                          'btree_files': mask['btree_files']})
+        received = stats['receiver']['page_mask']
+        self.assertEqual({key: received[key] for key in ('level', 'files', 'heap_files', 'btree_files')},
+                         {key: mask[key] for key in ('level', 'files', 'heap_files', 'btree_files')})
+        # initdb here makes no data checksums (PostgreSQL 17's default): B's pages are not checked.
+        self.assertEqual((mask['checksums'], received['checksums']['checked']), (False, False))
         self.assertGreater(stats['pages']['reused'], 0)
         self.check_copy(basis, stats, 'mask')
 
@@ -1468,6 +1475,34 @@ class RealServerTests(unittest.TestCase):
         self.assertEqual(self.sql('SELECT count(*) FROM pg_replication_slots'), '0')
         self.assertEqual(self.eventually("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pgdelta'",
                                          '0'), '0')
+
+
+class ChecksummedServerTests(RealServerTests):
+    """The same primary with data checksums (build step 4): --page-mask m1 checks B's masked pages as it hashes them,
+    and a page of B whose masked field rotted is sent, so the copy passes pg_checksums (negative control (b))."""
+    INITDB_EXTRA = ('--data-checksums',)
+
+    def test_page_mask_sends_a_page_of_b_that_fails_its_checksum(self):
+        basis = self.root / 'B-rot'
+        shutil.copytree(self.stale, basis)
+        relpath = self.sql("SELECT pg_relation_filepath('static_rows')", 'bank')
+        data = bytearray((basis / relpath).read_bytes())
+        page = 3 * PAGE
+        first_tuple = struct.unpack_from('<I', data, page + 24)[0] & 0x7FFF
+        data[page + first_tuple + 8] ^= 0x01  # its t_cid: M1 ignores it, the checksum does not
+        (basis / relpath).write_bytes(data)
+        stats = self.refresh(['--basis', basis, '--in-place', '--page-mask', 'm1'], 'rot')
+        self.assertTrue(stats['page_mask']['checksums'])
+        checks = stats['receiver']['page_mask']['checksums']
+        self.assertEqual((checks['checked'], checks['pages_failed'], checks['first_failures']),
+                         (True, 1, [[relpath, 3]]))
+        self.check_copy(basis, stats, 'rot')
+        verified = self.cmd([PG_BIN / 'pg_checksums', '--check', '-D', self.root / 'rot-copy'], check=False)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+
+for _name in [name for name in vars(RealServerTests) if name.startswith('test_')]:
+    setattr(ChecksummedServerTests, _name, None)  # only the test above runs on the checksummed primary
 
 
 if __name__ == '__main__':

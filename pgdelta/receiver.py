@@ -74,7 +74,7 @@ import tempfile
 import threading
 import time
 
-from pgdelta import __version__, flush, inplace, pagemask, placement, protocol, subpage
+from pgdelta import __version__, flush, inplace, pagemask, placement, protocol, relkinds, subpage
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
@@ -98,13 +98,16 @@ LEAF_CACHE_BYTES = 64 << 20
 REBUILDS = ('copy-patch', 'gap-fill')
 DEFAULT_REBUILD = 'copy-patch'
 JOIN_SECONDS = 10.0
+MASK_FAILURES_SHOWN = 5  # --page-mask: B's pages that failed their checksum, named in the statistics
 HELLO_KEYS = frozenset(('protocol_version', 'block', 'node_blocks', 'key', 'source_identity',
                         'root_mode', 'directories', 'files'))
 # Only a live source's HELLO has it (pgdelta.live): files follow in one APPEND before COMPLETE.
 # hash: the digest algorithm, absent for BLAKE2b (EXP-29); hash_offer: what a sender with --hash auto can use,
 # preferred first, of which this receiver picks the first it can use and names it in ACCEPT.
-# page_mask (--page-mask, pgdelta.pagemask): {"level": 1, "files": [[file index, kind], ...]}; this end hashes B's
-# pages of those files in their canonical forms too, so a page differing from S's only in hint fields is kept.
+# page_mask (--page-mask, pgdelta.pagemask): {"level": 1, "files": [[file index, kind], ...], "checksums": null or
+# {"blocks_per_segment": N}}; this end hashes B's pages of those files in their canonical forms too, so a page
+# differing from S's only in hint fields is kept. With "checksums" (the source has data checksums), each such page of
+# B is checked as it is hashed, and one that fails is sent (build step 4).
 HELLO_OPTIONAL_KEYS = frozenset(('appends', 'hash', 'hash_offer', 'compress_offer', 'subpage_offer', 'page_mask'))
 _CREATE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_CLOEXEC', 0)
                  | getattr(os, 'O_NOFOLLOW', 0))
@@ -382,8 +385,11 @@ class _Receiver:
                                   'threads': 0, 'tasks': 0}
         # --subpage (pgdelta.subpage): the HELLO's offer, and whether this end took it (it builds on B's bytes).
         self.subpage_offer, self.subpage = None, False
-        # --page-mask: the HELLO's level (None: no mask), and {file index: (kind, level)} for B's hashing.
+        # --page-mask: the HELLO's level (None: no mask), and {file index: (kind, level[, first block])} for B's
+        # hashing (a first block number: B's pages checked too); the blocks per segment when they are checked, and
+        # the pages of B that failed ([path, page]).
         self.page_mask, self.masks = None, {}
+        self.mask_blocks_per_segment, self.mask_failures = None, []
         self.subpage_counts = {'pages_partial': 0, 'pages_whole': 0, 'pages_same': 0, 'blocks_received': 0,
                                'block_digest_bytes': 0, 'hash_seconds': 0.0}
         # EXP-13's protocol timers, on the time.perf_counter() clock: publish_s counts from `launched` (the
@@ -720,7 +726,8 @@ class _Receiver:
         directories, self.files = parse_entries(hello['directories'], hello['files'])
         self.directories = sorted(directories, key=lambda entry: entry.path)
         if 'page_mask' in hello:
-            self.page_mask, self.masks = parse_page_mask(hello['page_mask'], len(self.files), self.block)
+            self.page_mask, self.mask_blocks_per_segment, self.masks = parse_page_mask(
+                hello['page_mask'], [entry.path for entry in self.files], self.block)
 
     def _create_staging(self):
         output = self.setup.output
@@ -773,6 +780,8 @@ class _Receiver:
                 self.hash_basis_seconds += time.perf_counter() - started
                 if tree.size != size:
                     raise TransferError(f'basis file {path} changed size during the run; B must be immutable')
+                if tree.failed:  # --page-mask: B's pages that failed their checksum, which the sender now sends
+                    self.mask_failures += [[path, page] for page in tree.failed]
                 # B's file has been read in full: in place, it may be written from now on.
                 self.basis_hashed = index + 1
                 if keep:
@@ -829,7 +838,7 @@ class _Receiver:
                                                    mask=self.masks.get(index))
                 finally:
                     os.close(fd)
-                entries = [(node, leaves) for node, (_, leaves) in zip(nodes, parts)]
+                entries = [(node, part[1]) for node, part in zip(nodes, parts)]
             except _SizeChanged:
                 raise TransferError(f'basis file {path} changed size during the run; '
                                     f'B must be immutable') from None
@@ -1526,17 +1535,33 @@ class _Receiver:
                                    for key, value in self.subpage_counts.items()}}
         if self.page_mask is not None:
             # Only with --page-mask, so a session without it keeps its COMPLETE frame's bytes.
-            kinds = [kind for kind, _ in self.masks.values()]
+            kinds = [mask[0] for mask in self.masks.values()]
+            checked = self.mask_blocks_per_segment is not None
             stats['page_mask'] = {'level': self.page_mask, 'files': len(kinds),
-                                  'heap_files': kinds.count(pagemask.HEAP), 'btree_files': kinds.count(pagemask.BTREE)}
+                                  'heap_files': kinds.count(pagemask.HEAP), 'btree_files': kinds.count(pagemask.BTREE),
+                                  'checksums': {'checked': checked,
+                                                'reason': None if checked else 'the source has no data checksums',
+                                                'pages_failed': len(self.mask_failures),
+                                                'first_failures': self.mask_failures[:MASK_FAILURES_SHOWN]}}
         return stats
 
 
-def parse_page_mask(value, file_count, block):
-    """HELLO's page_mask: (level, {file index: (kind, level)}). Level 2 (outcome hints) needs the history check of
-    build step 3, which doesn't exist yet, so only level 1 is taken."""
-    if not isinstance(value, dict) or set(value) != {'level', 'files'} or not isinstance(value['files'], list):
-        raise ProtocolError('HELLO page_mask must be an object with level and files')
+def parse_page_mask(value, paths, block):
+    """HELLO's page_mask, for the listed `paths`: (level, blocks per segment or None, {file index: mask}), a mask
+    being (kind, level), or (kind, level, the file's first block number) when B's pages are checked (the source has
+    data checksums). Level 2 (outcome hints) needs the history check of build step 3, which doesn't exist yet, so
+    only level 1 is taken."""
+    file_count = len(paths)
+    if (not isinstance(value, dict) or set(value) != {'level', 'files', 'checksums'}
+            or not isinstance(value['files'], list)):
+        raise ProtocolError('HELLO page_mask must be an object with level, files and checksums')
+    checksums = value['checksums']
+    per_segment = None
+    if checksums is not None:
+        if (not isinstance(checksums, dict) or set(checksums) != {'blocks_per_segment'}
+                or type(checksums['blocks_per_segment']) is not int or checksums['blocks_per_segment'] < 1):
+            raise ProtocolError('HELLO page_mask checksums must be null or {"blocks_per_segment": a positive integer}')
+        per_segment = checksums['blocks_per_segment']
     level = value['level']
     if type(level) is not int or level != pagemask.M1:
         raise ProtocolError(f'HELLO page_mask level must be {pagemask.M1}, not {level!r}')
@@ -1548,8 +1573,14 @@ def parse_page_mask(value, file_count, block):
                 or not 0 <= item[0] < file_count or item[1] not in (pagemask.HEAP, pagemask.BTREE)
                 or item[0] in masks):
             raise ProtocolError(f'invalid HELLO page_mask entry {item!r}')
-        masks[item[0]] = (item[1], level)
-    return level, masks
+        if per_segment is None:
+            masks[item[0]] = (item[1], level)
+            continue
+        segment = relkinds.segment(paths[item[0]])
+        if segment is None:
+            raise ProtocolError(f'HELLO page_mask names {paths[item[0]]!r}, not a relation\'s main fork')
+        masks[item[0]] = (item[1], level, segment * per_segment)
+    return level, per_segment, masks
 
 
 def _wal_range(wal):

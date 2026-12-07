@@ -28,7 +28,7 @@ from pgdelta.pagemask import BTREE, HEAP, NONE
 
 GLOBAL_TABLESPACE = 1664  # pg_global; 0 is the database's default tablespace, pg_default under base/
 TIMEOUT = 120.0  # seconds for one psql process
-_MAIN_FORK = re.compile(r'(base/[0-9]+|global)/([0-9]+)(?:\.[0-9]+)?')
+_MAIN_FORK = re.compile(r'(base/[0-9]+|global)/([0-9]+)(?:\.([0-9]+))?')
 
 DATABASES_SQL = ("SELECT json_agg(json_build_array(oid::bigint, datname) ORDER BY oid) FROM pg_database "
                  "WHERE datallowconn AND has_database_privilege(oid, 'CONNECT')")
@@ -61,6 +61,14 @@ class RelationKinds:
     def summary(self):
         return {'databases': self.databases, 'skipped': self.skipped, 'relation_files': len(self.files),
                 'seconds': round(self.seconds, 4)}
+
+
+def segment(path):
+    """The segment number of a relation main fork's file (its .N suffix, 0 without one), or None for another file."""
+    match = _MAIN_FORK.fullmatch(path)
+    if match is None:
+        return None
+    return int(match.group(3) or 0)
 
 
 def quote_connect_argument(name):

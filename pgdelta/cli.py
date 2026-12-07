@@ -295,9 +295,10 @@ def _source_kind_option(parser):
                              'space and padding, heap t_cid, the btree cycle id and BTP_SPLIT_END; never the LSN), '
                              'so a page of B that differs from the source\'s only there is kept instead of sent. '
                              'The relation kinds are read from each database\'s catalog after pg_backup_start; '
-                             'every other file is compared byte for byte. A kept page keeps B\'s checksum, which '
-                             'nothing checks yet (docs/research/2026-12-07-masked-page-comparison.md, build step '
-                             '4). Off until a held-out run (default: %(default)s)')
+                             'every other file is compared byte for byte. Where the source has data checksums, '
+                             'the receiver checks each masked page of B as it hashes it, and one that fails is sent '
+                             '(docs/research/2026-12-07-masked-page-comparison.md). Off until a held-out run '
+                             '(default: %(default)s)')
 
 
 def _tls_options(parser, peer):

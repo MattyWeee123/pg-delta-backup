@@ -140,3 +140,66 @@ def mask_run(data, kind, level=M1):
         return native.mask_run(library, data, kind, level)
     view = memoryview(data)
     return b''.join(mask(bytes(view[i:i + BLCKSZ]), kind, level) for i in range(0, len(view), BLCKSZ))
+
+
+# --- the destination's checksum check of the pages it keeps (build step 4) ------------------------------------------
+# M1 ignores pd_checksum, so a page of B whose masked fields rotted would compare equal to S's and be kept with a
+# checksum that fails. Where the source has data checksums, the receiver checks each page of a masked file of B as it
+# hashes it, and gives one that fails a leaf digest that cannot equal S's (poison), so the sender sends S's page.
+
+_N_SUMS, _FNV_PRIME, _MASK32 = 32, 16777619, 0xFFFFFFFF
+_BASE_OFFSETS = (
+    0x5B1F36E9, 0xB8525960, 0x02AB50AA, 0x1DE66D2A, 0x79FF467A, 0x9BB9F8A3, 0x217E7CD2, 0x83E13D2C,
+    0xF8D4474F, 0xE39EB970, 0x42C6AE16, 0x993216FA, 0x7B093B5D, 0x98DAFF3C, 0xF718902A, 0x0B1C9CDB,
+    0xE58F764B, 0x187636BC, 0x5D7B3BB1, 0xE73DE7DE, 0x92BEC979, 0xCCA6C0B2, 0x304A0979, 0x85AA43D4,
+    0x783125BB, 0x6CA8EAA2, 0xE407EAC6, 0x4B5CFC3E, 0x9FBF8C76, 0x15CA20BE, 0xF2CA9FD3, 0x959BD756)
+NO_SKIP_LSN = (1 << 64) - 1  # native.checksum_pages skips pages at or past this LSN: none
+
+
+def page_checksum(page, blkno):
+    """PostgreSQL's pg_checksum_page (src/include/storage/checksum_impl.h) of an 8 KiB page that is block `blkno`
+    of its relation: the reference for pgdelta/native.c's pgd_page_checksum."""
+    words = list(struct.unpack_from(f'<{BLCKSZ // 4}I', page))
+    words[2] &= 0xFFFF0000  # pd_checksum (bytes 8-9) counts as zero
+    sums = list(_BASE_OFFSETS)
+    for row in range(0, len(words), _N_SUMS):
+        for j in range(_N_SUMS):
+            tmp = sums[j] ^ words[row + j]
+            sums[j] = ((tmp * _FNV_PRIME) & _MASK32) ^ (tmp >> 17)
+    for _ in range(2):
+        for j in range(_N_SUMS):
+            tmp = sums[j]
+            sums[j] = ((tmp * _FNV_PRIME) & _MASK32) ^ (tmp >> 17)
+    result = 0
+    for value in sums:
+        result ^= value
+    return ((result ^ blkno) & _MASK32) % 65535 + 1
+
+
+def checksum_failures(data, first_blkno):
+    """Indexes of the whole pages of `data` (the first being block `first_blkno` of its relation) whose checksum
+    fails: every page but a new one (pd_upper 0, which PostgreSQL never checksums). The native core where built."""
+    whole = len(data) - len(data) % BLCKSZ
+    if not whole:
+        return []
+    from pgdelta import native
+    library = native.load()
+    pages = memoryview(data)[:whole]
+    if library is not None:
+        count = whole // BLCKSZ
+        failures, bad, _ = native.checksum_pages(library, pages, first_blkno, NO_SKIP_LSN, max_bad=count)
+        return bad if failures else []
+    bad = []
+    for index in range(whole // BLCKSZ):
+        page = pages[index * BLCKSZ:(index + 1) * BLCKSZ]
+        if struct.unpack_from('<H', page, 14)[0] == 0:
+            continue
+        if page_checksum(page, first_blkno + index) != struct.unpack_from('<H', page, 8)[0]:
+            bad.append(index)
+    return bad
+
+
+def poison(digest):
+    """A leaf digest that differs from `digest` in every byte: given to a page of B that fails its checksum, it
+    cannot equal S's digest of the page the mask would have kept (S's equals `digest` then)."""
+    return bytes(byte ^ 0xFF for byte in digest)
