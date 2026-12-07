@@ -954,6 +954,7 @@ class StubSessionTests(StubServerTestCase):
                               (('--source-kind', 'datadir', '--pg-conn', 'x'), '--pg-conn and --psql are for'),
                               (('--source-kind', 'datadir', '--live-timeout', '5'), '--live-timeout is for'),
                               (('--source-kind', 'datadir', '--checkpoint', 'spread'), '--checkpoint is for'),
+                              (('--source-kind', 'datadir', '--page-mask', 'm1'), '--page-mask is for'),
                               (('--source-kind', 'live', '--pg-conn', 'x', '--live-timeout', '0'),
                                'must be a positive number of seconds')):
             kind = () if args else ('--source-kind', 'live')
@@ -1364,6 +1365,24 @@ class RealServerTests(unittest.TestCase):
                          live.parse_lsn(info['start_lsn']))
         self.assertFalse(os.path.lexists(basis / MARKER))
         self.check_copy(basis, stats, 'in-place')
+
+    def test_in_place_refresh_with_page_mask_recovers_to_a_consistent_state(self):
+        """--page-mask m1 (build step 2): the kinds come from every database's catalog, both ends mask the same
+        files, and the refreshed copy recovers, passes pg_amcheck --heapallindexed and holds a consistent state."""
+        basis = self.root / 'B-mask'
+        shutil.copytree(self.stale, basis)
+        stats = self.refresh(['--basis', basis, '--in-place', '--page-mask', 'm1'], 'mask')
+        mask = stats['page_mask']
+        self.assertEqual((mask['level'], mask['catalog']['skipped']), (1, []))
+        self.assertGreater(mask['heap_files'], 0)
+        self.assertGreater(mask['btree_files'], 0)
+        self.assertEqual(mask['files'], mask['heap_files'] + mask['btree_files'])
+        self.assertEqual(sorted(db['name'] for db in mask['catalog']['databases']), ['bank', 'postgres', 'template1'])
+        self.assertEqual(stats['receiver']['page_mask'], {'level': 1, 'files': mask['files'],
+                                                          'heap_files': mask['heap_files'],
+                                                          'btree_files': mask['btree_files']})
+        self.assertGreater(stats['pages']['reused'], 0)
+        self.check_copy(basis, stats, 'mask')
 
     def test_new_copy_under_load_recovers_to_a_consistent_state(self):
         basis, output = self.root / 'B-new', self.root / 'O-new'

@@ -2,8 +2,8 @@
 
 Design and correctness argument: docs/research/2026-12-07-masked-page-comparison.md (owner's yes to build step 1,
 December 7, 2026). Both ends hash a page's canonical form instead of its bytes, so a destination page that differs
-from the source's only in these fields is reused instead of sent. Nothing calls this with a mask yet: the relation
-kinds (step 2) and the history check (step 3) come first.
+from the source's only in these fields is reused instead of sent. --page-mask m1 (step 2) masks a live source's
+heap and btree files (pgdelta.relkinds); level 2 waits for the history check (step 3).
 
 This module is the reference; pgdelta/native.c's pgd_mask_page computes the very same bytes (tests compare them),
 and mask_run() uses it where the native core is built.

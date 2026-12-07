@@ -136,6 +136,11 @@ M2 when provable, else M1) until a held-out session (rule 15).
 2. **Relation kinds.** In live mode the sender already connects to the source. For each database it reads
    relfilenode to heap or btree, puts the map in the session header (protocol.py), and passes a kind per file to
    both sides' leaf hashing. Unknown or new files are compared byte for byte.
+   - Built December 7 (owner's yes): pgdelta/relkinds.py reads each database's catalog in its own psql process after
+     pg_backup_start; the HELLO's `page_mask` names the masked files; `--page-mask off|m1` (m2/auto wait for step 3).
+     Tests: tests/test_pgdelta_page_mask_transfer.py (hint-only pages kept under m1, sent with off; LSN, outcome hints,
+     unknown files and FSM forks still sent; the process workers and the live reader mask too) and a real-server
+     live refresh with m1 that recovers and passes pg_amcheck --heapallindexed (tests/test_pgdelta_live.py).
 3. **History and checksum check (for M2).**
    - The receiver reads the old copy's pg_control: state, timeline, checkpoint, minRecoveryPoint, checksum version.
    - The sender gets the source's timeline history over the replication connection pgdelta already uses for WAL.

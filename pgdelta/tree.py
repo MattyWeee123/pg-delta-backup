@@ -164,14 +164,15 @@ def _sigint_blocked():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def _worker_hash_nodes(path, identity, size, block, node_blocks, keep_leaves, nodes):
-    """[(node digest, leaf digests or b'')] for `nodes` of the file at `path`, in a worker process."""
+def _worker_hash_nodes(path, identity, size, block, node_blocks, keep_leaves, mask, nodes):
+    """[(node digest, leaf digests or b'')] for `nodes` of the file at `path`, in a worker process; `mask` as
+    Hasher.leaves'."""
     fd = open_regular(path)
     try:
         info = os.fstat(fd)
         if (info.st_dev, info.st_ino) != identity:
             raise OSError(errno.ESTALE, 'the file was replaced while it was hashed', path)
-        return [_hash_node(fd, size, _WORKER.hasher, block, node_blocks, keep_leaves, node) for node in nodes]
+        return [_hash_node(fd, size, _WORKER.hasher, block, node_blocks, keep_leaves, mask, node) for node in nodes]
     finally:
         os.close(fd)
 
@@ -335,11 +336,13 @@ class HashPool:
             raise HashingStopped('hashing stopped: the pool was closed') from exc
 
     def node_digests(self, path, fd, size, hasher, block, node_blocks, nodes, keep_leaves, *, stop=None,
-                     window=None):
+                     window=None, mask=None):
         """[(node digest, leaf digests or b'') for node in nodes] of the regular file open as `fd`.
 
         `path` is where `fd` was opened; process workers reopen it and check
         that it is the same file. Raises _SizeChanged if a node ends early.
+        `mask` (kind, level), or None, is passed on to Hasher.leaves
+        (--page-mask: the pages' canonical forms are hashed).
         """
         nodes = list(nodes)
         if self.backend == 'process' and len(nodes) > 1:
@@ -350,13 +353,13 @@ class HashPool:
             if len(chunks) > 1:
                 info = os.fstat(fd)
                 task = functools.partial(_worker_hash_nodes, os.fspath(path), (info.st_dev, info.st_ino), size,
-                                         block, node_blocks, keep_leaves)
+                                         block, node_blocks, keep_leaves, mask)
                 return [part for chunk in self.map(task, chunks, stop=stop, window=window) for part in chunk]
         if self.backend == 'process':
             pool = SERIAL  # one task's worth: cheaper here than a round trip to a worker
         else:
             pool = self
-        task = functools.partial(_hash_node, fd, size, hasher, block, node_blocks, keep_leaves)
+        task = functools.partial(_hash_node, fd, size, hasher, block, node_blocks, keep_leaves, mask)
         return pool.map(task, nodes, stop=stop, window=window)
 
     def block_digests(self, path, fd, size, hasher, block, node_blocks, nodes, *, stop=None):
@@ -497,7 +500,7 @@ def _piece_bytes(block):
     return block * max(1, READ_BYTES // block)
 
 
-def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=True):
+def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=True, mask=None):
     view = memoryview(bytearray(_piece_bytes(block)))
     leaves_per_node = node_blocks * DIGEST_SIZE
     nodes, leaves, pending = bytearray(), bytearray(), bytearray()
@@ -505,7 +508,7 @@ def hash_stream(stream, hasher, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_le
     while True:
         filled = _read_full(stream, view)
         size += filled
-        digests = hasher.leaves(view[:filled], block)
+        digests = hasher.leaves(view[:filled], block, mask)
         for offset in range(0, len(digests), DIGEST_SIZE):
             pending += digests[offset:offset + DIGEST_SIZE]
             if len(pending) == leaves_per_node:
@@ -551,15 +554,15 @@ def _read_span(fd, length, offset):
     return view
 
 
-def _hash_node(fd, size, hasher, block, node_blocks, keep_leaves, node):
-    """(node digest, leaf digests or b'') of one node of a file of `size` bytes."""
+def _hash_node(fd, size, hasher, block, node_blocks, keep_leaves, mask, node):
+    """(node digest, leaf digests or b'') of one node of a file of `size` bytes; `mask` as Hasher.leaves'."""
     offset = node * block * node_blocks
     end = min(offset + block * node_blocks, size)
     piece = _piece_bytes(block)
     parts = []
     while offset < end:
         length = min(piece, end - offset)
-        parts.append(hasher.leaves(_read_span(fd, length, offset), block))
+        parts.append(hasher.leaves(_read_span(fd, length, offset), block, mask))
         offset += length
     leaves = b''.join(parts)
     return hasher.node(leaves), leaves if keep_leaves else b''
@@ -580,13 +583,14 @@ def _block_node(fd, size, hasher, block, node_blocks, node):
 
 
 def hash_file(path, key, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=True, hasher=None,
-              pool=None, stop=None, window=None):
+              pool=None, stop=None, window=None, mask=None):
     """Hash tree of the regular file at `path`, its nodes hashed on `pool` (default: this thread).
 
     If the file's length changes while it is read, it is hashed again in one
     sequential pass, so the tree's size is what that pass read and a caller
     that compares it with the expected size reports the change. `stop` and
-    `window` are passed on to HashPool.map.
+    `window` are passed on to HashPool.map. With `mask` (kind, level), the
+    pages' canonical forms are hashed (--page-mask; Hasher.leaves).
     """
     hasher = hasher or Hasher(key)
     fd = open_regular(path)
@@ -595,12 +599,12 @@ def hash_file(path, key, block=BLOCK, node_blocks=NODE_BLOCKS, *, keep_leaves=Tr
         try:
             parts = (pool or SERIAL).node_digests(path, fd, size, hasher, block, node_blocks,
                                                   range(node_count(size, block, node_blocks)), keep_leaves,
-                                                  stop=stop, window=window)
+                                                  stop=stop, window=window, mask=mask)
             if os.pread(fd, 1, size):
                 raise _SizeChanged
         except _SizeChanged:
             with open(fd, 'rb', buffering=0, closefd=False) as stream:
-                return hash_stream(stream, hasher, block, node_blocks, keep_leaves=keep_leaves)
+                return hash_stream(stream, hasher, block, node_blocks, keep_leaves=keep_leaves, mask=mask)
         nodes = b''.join([digest for digest, _ in parts])
         leaves = b''.join([blob for _, blob in parts])
         return FileTree(size, block, node_blocks, hasher.file(size, nodes), nodes, leaves)

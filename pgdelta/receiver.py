@@ -74,7 +74,7 @@ import tempfile
 import threading
 import time
 
-from pgdelta import __version__, flush, inplace, placement, protocol, subpage
+from pgdelta import __version__, flush, inplace, pagemask, placement, protocol, subpage
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
@@ -103,7 +103,9 @@ HELLO_KEYS = frozenset(('protocol_version', 'block', 'node_blocks', 'key', 'sour
 # Only a live source's HELLO has it (pgdelta.live): files follow in one APPEND before COMPLETE.
 # hash: the digest algorithm, absent for BLAKE2b (EXP-29); hash_offer: what a sender with --hash auto can use,
 # preferred first, of which this receiver picks the first it can use and names it in ACCEPT.
-HELLO_OPTIONAL_KEYS = frozenset(('appends', 'hash', 'hash_offer', 'compress_offer', 'subpage_offer'))
+# page_mask (--page-mask, pgdelta.pagemask): {"level": 1, "files": [[file index, kind], ...]}; this end hashes B's
+# pages of those files in their canonical forms too, so a page differing from S's only in hint fields is kept.
+HELLO_OPTIONAL_KEYS = frozenset(('appends', 'hash', 'hash_offer', 'compress_offer', 'subpage_offer', 'page_mask'))
 _CREATE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_CLOEXEC', 0)
                  | getattr(os, 'O_NOFOLLOW', 0))
 _KERNEL_COPY = sys.platform.startswith('linux') and hasattr(os, 'copy_file_range')
@@ -380,6 +382,8 @@ class _Receiver:
                                   'threads': 0, 'tasks': 0}
         # --subpage (pgdelta.subpage): the HELLO's offer, and whether this end took it (it builds on B's bytes).
         self.subpage_offer, self.subpage = None, False
+        # --page-mask: the HELLO's level (None: no mask), and {file index: (kind, level)} for B's hashing.
+        self.page_mask, self.masks = None, {}
         self.subpage_counts = {'pages_partial': 0, 'pages_whole': 0, 'pages_same': 0, 'blocks_received': 0,
                                'block_digest_bytes': 0, 'hash_seconds': 0.0}
         # EXP-13's protocol timers, on the time.perf_counter() clock: publish_s counts from `launched` (the
@@ -715,6 +719,8 @@ class _Receiver:
         self.root_mode = root_mode
         directories, self.files = parse_entries(hello['directories'], hello['files'])
         self.directories = sorted(directories, key=lambda entry: entry.path)
+        if 'page_mask' in hello:
+            self.page_mask, self.masks = parse_page_mask(hello['page_mask'], len(self.files), self.block)
 
     def _create_staging(self):
         output = self.setup.output
@@ -760,7 +766,8 @@ class _Receiver:
                 started = time.perf_counter()
                 try:
                     tree = hash_file(self.setup.basis / path, None, self.block, self.node_blocks,
-                                     keep_leaves=keep, hasher=self.hasher, pool=self.pool, stop=self.stop)
+                                     keep_leaves=keep, hasher=self.hasher, pool=self.pool, stop=self.stop,
+                                     mask=self.masks.get(index))
                 except OSError as exc:
                     raise TransferError(f'cannot read basis file {path}: {exc}') from exc
                 self.hash_basis_seconds += time.perf_counter() - started
@@ -818,7 +825,8 @@ class _Receiver:
                 fd = open_regular(self.setup.basis / path)
                 try:
                     parts = self.pool.node_digests(self.setup.basis / path, fd, size, self.hasher, self.block,
-                                                   self.node_blocks, nodes, True, stop=self.stop)
+                                                   self.node_blocks, nodes, True, stop=self.stop,
+                                                   mask=self.masks.get(index))
                 finally:
                     os.close(fd)
                 entries = [(node, leaves) for node, (_, leaves) in zip(nodes, parts)]
@@ -1516,7 +1524,32 @@ class _Receiver:
             stats['subpage'] = {'offered': self.subpage_offer, 'accepted': self.subpage,
                                 **{key: round(value, 6) if isinstance(value, float) else value
                                    for key, value in self.subpage_counts.items()}}
+        if self.page_mask is not None:
+            # Only with --page-mask, so a session without it keeps its COMPLETE frame's bytes.
+            kinds = [kind for kind, _ in self.masks.values()]
+            stats['page_mask'] = {'level': self.page_mask, 'files': len(kinds),
+                                  'heap_files': kinds.count(pagemask.HEAP), 'btree_files': kinds.count(pagemask.BTREE)}
         return stats
+
+
+def parse_page_mask(value, file_count, block):
+    """HELLO's page_mask: (level, {file index: (kind, level)}). Level 2 (outcome hints) needs the history check of
+    build step 3, which doesn't exist yet, so only level 1 is taken."""
+    if not isinstance(value, dict) or set(value) != {'level', 'files'} or not isinstance(value['files'], list):
+        raise ProtocolError('HELLO page_mask must be an object with level and files')
+    level = value['level']
+    if type(level) is not int or level != pagemask.M1:
+        raise ProtocolError(f'HELLO page_mask level must be {pagemask.M1}, not {level!r}')
+    if block != pagemask.BLCKSZ:
+        raise ProtocolError(f'HELLO page_mask needs {pagemask.BLCKSZ}-byte pages, not {block}')
+    masks = {}
+    for item in value['files']:
+        if (not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or type(item[1]) is not int
+                or not 0 <= item[0] < file_count or item[1] not in (pagemask.HEAP, pagemask.BTREE)
+                or item[0] in masks):
+            raise ProtocolError(f'invalid HELLO page_mask entry {item!r}')
+        masks[item[0]] = (item[1], level)
+    return level, masks
 
 
 def _wal_range(wal):

@@ -28,7 +28,8 @@ import os
 import threading
 import time
 
-from pgdelta import __version__, datadir, inplace, live, manifest, matching, native, protocol, subpage, transport, waits
+from pgdelta import (__version__, datadir, inplace, live, manifest, matching, native, pagemask, protocol, relkinds,
+                     subpage, transport, waits)
 from pgdelta import compress as compression
 from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
@@ -541,8 +542,11 @@ class _Sender:
                  window, key, jobs, hash_backend, source_kind=datadir.DEFAULT_SOURCE_KIND, pg_controldata=None,
                  busy_inflight_bytes=None, pg_conn=None, psql=None, live_timeout=None,
                  hash_algorithm=DEFAULT_ALGORITHM, compress=None, checkpoint=live.DEFAULT_CHECKPOINT, subpage=False,
-                 read_ahead=0, hash_ahead=DEFAULT_HASH_AHEAD):
+                 read_ahead=0, hash_ahead=DEFAULT_HASH_AHEAD, page_mask=None, relation_kinds=None):
         self.started = time.perf_counter()
+        # --page-mask (pgdelta.pagemask): the level (None: off); the relation kinds (pgdelta.relkinds), read from a
+        # live source's catalog unless given; {file index: (kind, level)} of the listed files masked, sent in HELLO.
+        self.page_mask, self.relation_kinds, self.masks = page_mask, relation_kinds, {}
         # --hash-ahead (EXP-91): the planner thread of the files being hashed (None without it, or between
         # _send_files calls); what all its planners did.
         self.hash_ahead, self.planner = hash_ahead, None
@@ -709,6 +713,13 @@ class _Sender:
             raise InvalidInput(f'source kind must be one of {", ".join(datadir.SOURCE_KINDS)}, '
                                f'not {self.source_kind!r}')
         check_major(self.source, 'source')
+        if self.page_mask is not None:
+            if self.page_mask != pagemask.M1:
+                raise InvalidInput(f'page mask level must be {pagemask.M1} (m1): level 2 needs the history check '
+                                   f'of build step 3, not built yet')
+            if self.relation_kinds is None and self.source_kind != 'live':
+                raise InvalidInput('--page-mask needs --source-kind live: the relation kinds come from the running '
+                                   'source\'s catalog')
         if self.source_kind == 'datadir':
             # Refuses unless the cluster is cleanly shut down; lists only what pg_basebackup would send.
             self.selection = datadir.select(self.source, self.pg_controldata)
@@ -720,6 +731,13 @@ class _Sender:
             self._begin_live()
             self.live_start_seconds = round(time.perf_counter() - started, 4)
         self.block = self._resolve_block()
+        if self.page_mask is not None:
+            if self.block != pagemask.BLCKSZ:
+                raise InvalidInput(f'--page-mask needs {pagemask.BLCKSZ}-byte pages, not {self.block}')
+            if self.relation_kinds is None:
+                # After pg_backup_start: a file whose relation changes after this read holds only pages written
+                # since the backup started, which WAL replay restores (pgdelta.relkinds).
+                self.relation_kinds = relkinds.read(self.pg_conn, self.live.psql)
         if self.live is not None:
             self._start_checksums()
             if os.environ.get(NO_NATIVE_SEND_ENV) != '1' and native.load() is not None:
@@ -776,6 +794,14 @@ class _Sender:
             hello['compress_offer'] = [self.compress]
         if self.subpage:
             hello['subpage_offer'] = SUB_BLOCK
+        if self.page_mask is not None:
+            # Both ends hash these files' pages in their canonical forms (pgdelta.pagemask); every other file as is.
+            for index, entry in enumerate(inventory.files):
+                kind = self.relation_kinds.kind_of(entry.path)
+                if kind != pagemask.NONE:
+                    self.masks[index] = (kind, self.page_mask)
+            hello['page_mask'] = {'level': self.page_mask,
+                                  'files': [[index, kind] for index, (kind, _) in sorted(self.masks.items())]}
         self._send_json(protocol.HELLO, hello)
         accept = self.inbox.wait(lambda: self.inbox.accept, 'ACCEPT', 'accept')
         if offered is not None:
@@ -1009,11 +1035,12 @@ class _Sender:
             job.plan.whole = list(range(job.tree.node_count))
             return job
         try:
+            mask = self.masks.get(index)  # --page-mask: this file's (kind, level), or None
             if self.reader is not None:  # live: always entry.size bytes (pgdelta.live.Reader)
-                tree = self.reader.hash(entry)
+                tree = self.reader.hash(entry, mask)
             else:
                 tree = hash_file(self._source_file(entry.path), None, self.block, self.node_blocks,
-                                 hasher=self.hasher, pool=self.pool)
+                                 hasher=self.hasher, pool=self.pool, mask=mask)
         except OSError as exc:
             raise TransferError(f'cannot read source file {entry.path}: {exc}') from exc
         self.hash_source += time.perf_counter() - started
@@ -1586,7 +1613,15 @@ class _Sender:
             **({'subpage': {'requested': True, 'used': self.subpage_used,
                             **{k: round(v, 6) if isinstance(v, float) else v for k, v in self.subpage_counts.items()}}}
                if self.subpage else {}),
+            # --page-mask: the level, the files masked by kind, and the catalog read; absent without it.
+            **({'page_mask': self._page_mask_summary()} if self.page_mask is not None else {}),
         }
+
+    def _page_mask_summary(self):
+        kinds = [kind for kind, _ in self.masks.values()]
+        return {'level': self.page_mask, 'files': len(kinds), 'heap_files': kinds.count(pagemask.HEAP),
+                'btree_files': kinds.count(pagemask.BTREE),
+                'catalog': None if self.relation_kinds is None else self.relation_kinds.summary()}
 
 
 def run_sender(channel, source, *, identity=None, block=None, node_blocks=NODE_BLOCKS,
@@ -1594,7 +1629,7 @@ def run_sender(channel, source, *, identity=None, block=None, node_blocks=NODE_B
                hash_backend=DEFAULT_BACKEND, source_kind=datadir.DEFAULT_SOURCE_KIND, pg_controldata=None,
                busy_inflight_bytes=None, pg_conn=None, psql=None, live_timeout=None,
                hash_algorithm=DEFAULT_ALGORITHM, compress=None, checkpoint=live.DEFAULT_CHECKPOINT, subpage=False,
-               read_ahead=0, hash_ahead=DEFAULT_HASH_AHEAD, events=None):
+               read_ahead=0, hash_ahead=DEFAULT_HASH_AHEAD, events=None, page_mask=None, relation_kinds=None):
     """Run one session as the sender and return the statistics dict.
 
     On failure the raised PgDeltaError carries partial statistics in
@@ -1628,10 +1663,15 @@ def run_sender(channel, source, *, identity=None, block=None, node_blocks=NODE_B
     `hash_ahead` bytes (EXP-91): S's files are hashed on a thread of their own, up to that many bytes of files ahead
     of the one being sent, so S is read while a send blocks (_Planner); `read_ahead` threads then read the pages
     each file sends. 0 hashes on the sending thread, `window` files ahead. Only the order of the frames changes.
+    `page_mask` (pgdelta.pagemask.M1; None: off) has both ends compare heap and btree pages in their canonical forms,
+    so a page of B that differs from S's only in hint fields is kept, not sent (docs/research/
+    2026-12-07-masked-page-comparison.md). The kinds come from a live source's catalog (pgdelta.relkinds) unless
+    `relation_kinds` (a pgdelta.relkinds.RelationKinds) is given. A kept page keeps B's bytes, checksum included;
+    checking that checksum is build step 4, not built yet.
     """
     session = _Sender(channel, source, identity, block, node_blocks, high_churn_node_fraction,
                       window, key, jobs, hash_backend, source_kind, pg_controldata, busy_inflight_bytes,
                       pg_conn, psql, live_timeout, hash_algorithm, compress, checkpoint, subpage, read_ahead,
-                      hash_ahead)
+                      hash_ahead, page_mask, relation_kinds)
     session.events_path = events
     return session.run()

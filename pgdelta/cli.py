@@ -11,12 +11,15 @@ import tempfile
 import time
 import traceback
 
-from pgdelta import (datadir, flush, inplace, live, placement, prefetch, receiver, sender, threadnames, transport,
-                     walstream)
+from pgdelta import (datadir, flush, inplace, live, pagemask, placement, prefetch, receiver, sender, threadnames,
+                     transport, walstream)
 from pgdelta.errors import EXIT_TRANSFER_FAILURE, InvalidInput, PgDeltaError, TransferError
 from pgdelta.hashing import ALGORITHMS, DEFAULT_ALGORITHM, NODE_BLOCKS
 from pgdelta.identity import read_identity
 from pgdelta.tree import BACKENDS, DEFAULT_BACKEND
+
+# --page-mask: its choices and the pgdelta.pagemask level each means (m2 waits for build step 3's history check).
+PAGE_MASKS = {'off': None, 'm1': pagemask.M1}
 
 # The --jobs default: min(4, available CPUs) for `send` and `receive`, and min(4, CPUs // 2) on each
 # side for `local`, which runs both sides on this host; 1 (in-process) where that is below 2.
@@ -286,6 +289,15 @@ def _source_kind_option(parser):
                              'load for 30 s and lost 27.5 s of work, spread ran it half short for 4.5 minutes and '
                              'lost 51.8 s). pg_basebackup defaults to spread (default: '
                              f'{live.DEFAULT_CHECKPOINT})')
+    parser.add_argument('--page-mask', choices=PAGE_MASKS, default='off',
+                        help='--source-kind live: compare heap and btree pages with their unlogged hint fields '
+                             'masked (m1: the checksum, PD_PAGE_FULL and PD_HAS_FREE_LINES, pd_prune_xid, unused '
+                             'space and padding, heap t_cid, the btree cycle id and BTP_SPLIT_END; never the LSN), '
+                             'so a page of B that differs from the source\'s only there is kept instead of sent. '
+                             'The relation kinds are read from each database\'s catalog after pg_backup_start; '
+                             'every other file is compared byte for byte. A kept page keeps B\'s checksum, which '
+                             'nothing checks yet (docs/research/2026-12-07-masked-page-comparison.md, build step '
+                             '4). Off until a held-out run (default: %(default)s)')
 
 
 def _tls_options(parser, peer):
@@ -593,7 +605,8 @@ def _sender_kwargs(args, identity):
             'compress': None if getattr(args, 'compress', 'off') == 'off' else args.compress,
             'checkpoint': args.checkpoint or live.DEFAULT_CHECKPOINT,
             'subpage': getattr(args, 'subpage', False), 'read_ahead': _read_ahead(args),
-            'hash_ahead': getattr(args, 'hash_ahead', 0), 'events': getattr(args, 'events', None)}
+            'hash_ahead': getattr(args, 'hash_ahead', 0), 'events': getattr(args, 'events', None),
+            'page_mask': PAGE_MASKS[getattr(args, 'page_mask', 'off')]}
 
 
 def _read_ahead(args):
@@ -612,6 +625,8 @@ def _source_identity(args):
         raise InvalidInput('--live-timeout is for --source-kind live')
     if args.source_kind != 'live' and args.checkpoint is not None:
         raise InvalidInput('--checkpoint is for --source-kind live')
+    if args.source_kind != 'live' and getattr(args, 'page_mask', 'off') != 'off':
+        raise InvalidInput('--page-mask is for --source-kind live')
     if args.source_kind == 'datadir':
         if not args.pg_controldata:
             raise InvalidInput('--source-kind datadir needs --pg-controldata: it reads the cluster state '
