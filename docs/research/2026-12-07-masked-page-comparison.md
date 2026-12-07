@@ -230,6 +230,20 @@ M2 when provable, else M1) until a held-out session (rule 15).
      - Step 7 measures both.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
    pre-registered from this run's numbers.
+   - Run December 7 (owner: "free reign"; bench `hammerdb.page_masks`, commit 8093786). One session on the same
+     VMs, light-lane schedule and flags: mask off, then m1, each lane from the saved database staged afresh. Both
+     copies started at 7.0% of pages changed.
+     - **Pages sent:** 1,399,373 with off, 468,025 with m1 (0.334; the classification predicted 0.376). Data sent
+       11.48 GB against 3.84 GB.
+     - **Copy time:** 20.10 s against 13.95 s (0.694). pgdelta CPU on both VMs: 0.898.
+     - **Gates:** both copies passed recovery, TPC-C consistency and pg_amcheck. The source has data checksums, and
+       no masked page of B failed the receiver's check.
+     - **Where the time went:** the sender's send loop fell from 14.1 s to 6.1 s. The receiver's hashing of B rose
+       13% (10.45 to 11.85 s: the mask on Ice Lake), while rebuilding and fsync halved.
+     - **What binds m1's run now:** one destination thread, 79% of the time.
+     - Every prediction held. All five are in the pre-registration, kept outside the repository.
+     - The local model didn't predict the gain (pages sent m1/off: 0.921 locally, 0.334 on the VM). The offline
+       classification of the VM's own pages did.
 8. **A held-out session** before any default changes (rule 15).
 
 Rough effort: steps 1-5 one to two days; the VM session about $3-5.
