@@ -113,6 +113,11 @@ def write(run_dir: Path, cfg: RunConfig, facts: dict, estimate: dict | None = No
         if not r:
             lines.append(f"| {lane['label']} | failed | | | | | | |")
             continue
+        if 'pageclass' in r:  # hammerdb.pageclass: the pages classified in place of a copy
+            pc = r['pageclass']
+            lines.append(f"| {lane['label']} | no copy: pages classified | | | "
+                         f"{pc['differing_pages_without_mask']:,} differ | {pc['identical']:,} identical | – | – |")
+            continue
         share = f"{100 * r['bytes_sent'] / database:.1f}%" if database else '–'
         ratio = f"{r['elapsed'] / base_mean:.2f}×" if base_mean else '–'
         sent_cell, reused_cell = ('–' if r.get(key) is None else f"{r[key]:,}" for key in ('pages_sent', 'pages_reused'))

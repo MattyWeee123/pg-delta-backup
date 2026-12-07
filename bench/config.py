@@ -126,6 +126,9 @@ class RunConfig:
                                      'copy beside the old one would not fit')
                 if self.repeats != 1:
                     raise ValueError('a snapshot run has one lane per method (each uses up the old copy)')
+                if self.hammerdb.get('pageclass') and self.methods != ['pgdelta-inplace']:
+                    raise ValueError('hammerdb.pageclass classifies the old copy the standby kept: methods must be '
+                                     '["pgdelta-inplace"] alone')
                 if self.spare_disk_gb:
                     raise ValueError('a snapshot run has no spare disk: set spare_disk_gb to 0')
             elif self.spare_disk_gb * 1e9 < need_spare:

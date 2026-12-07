@@ -95,6 +95,8 @@ DEFAULTS = {
     'preread': True,          # snapshot runs: read both copies once first (the destination's cache then dropped)
     'wal_link_max': 0.5,      # snapshot runs: stop a lane before its copy if the load writes WAL faster than this
                               # share of the measured link (each copy must also ship the WAL written meanwhile)
+    'pageclass': False,       # snapshot runs, pgdelta in place only: when the meter fires, stop the load and classify
+                              # every page against the old copy instead of copying (bench/monitor/pageclass.py)
 }
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
@@ -162,6 +164,10 @@ def options(given: dict | None) -> dict:
             raise ValueError(f'hammerdb: {key} must be more than zero')
     if not isinstance(out['preread'], bool):
         raise ValueError('hammerdb: preread is true or false')
+    if not isinstance(out['pageclass'], bool):
+        raise ValueError('hammerdb: pageclass is true or false')
+    if out['pageclass'] and out['snapshot'] is None:
+        raise ValueError('hammerdb: pageclass needs a snapshot run (the old copy is the standby that followed)')
     if not isinstance(out['wal_link_max'], (int, float)) or not 0 < out['wal_link_max'] <= 1:
         raise ValueError('hammerdb: wal_link_max is a share of the link between 0 and 1')
     return out
@@ -1078,6 +1084,8 @@ def _snap_lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, log, link_mbit
     marks['window_start'] = marks['baseline'][0]
     behind = timing['behind']
     behind['outage_s'] = round(marks['copy_start'] - cut['t'], 1)
+    if h['pageclass']:
+        return _pageclass_phase(src, dst, driver, name, lane, run_dir, mon, cut, lsn0, timing, marks, live, log)
     live.phase('copying', outage_s=behind['outage_s'])
 
     def changed_at_copy(result, timing):  # exactly, up to the copy's own start checkpoint
@@ -1094,6 +1102,66 @@ def _snap_lane(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, log, link_mbit
 
     return _copy_phase(cfg, h, src, dst, driver, lane, run_dir, mon, gcp, PG17, log, name, marks, timing, target,
                        path, stop_source=False, pagediff=False, live=live, on_done=changed_at_copy)
+
+
+# Every block changed between `since` and `upto`, from the WAL summaries (CHANGED counts the same rows).
+CHANGED_ROWS = ("WITH s AS (SELECT * FROM pg_available_wal_summaries() WHERE end_lsn > '{since}' AND start_lsn < '{upto}') "
+                "SELECT DISTINCT c.reltablespace, c.reldatabase, c.relfilenode, c.relforknumber, c.relblocknumber "
+                "FROM s, pg_wal_summary_contents(s.tli, s.start_lsn, s.end_lsn) c WHERE NOT c.is_limit_block")
+PAGECLASS_PORT = 7000  # pgdelta's port, open from the source to the destination; nothing else uses it here
+
+
+def _pageclass_phase(src, dst, driver, name, lane, run_dir, mon, cut, lsn0, timing, marks, live, log) -> dict:
+    """In place of the copy (hammerdb.pageclass; owner's yes, December 7, 2026): the load stopped, a checkpoint
+    on the source (where a copy would start), the blocks changed since the cut listed from the WAL summaries, the
+    source stopped, its base/ and global/ streamed to the destination, and bench/monitor/pageclass.py run there
+    against the old copy (the standby stopped at the cut). The lane's result carries the classifier's report."""
+    lane_id = lane['id']
+    lane_dir = run_dir / 'lanes' / lane_id
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    live.phase('classifying pages')
+    live.stop_orders()
+    (lane_dir / 'hammerdb.log').write_text(driver.logs(name))
+    driver.stop(name)
+    if mon.on:
+        for vm, role in ((src, 'source'), (dst, 'dest')):
+            vm.ssh(mon.stop(role, lane_id), check=False, timeout=1800)
+            mon.fetch(vm, role, lane_id, run_dir)
+        _driver_monitor_end(mon, driver, lane_id, run_dir, log)
+    psql = _psql(PG17)
+    stop_redo = src.ssh(f'{psql} -c CHECKPOINT -c "SELECT redo_lsn FROM pg_control_checkpoint()"').split()[-1]
+    _summarized(src, PG17, stop_redo)
+    got = _changed(src, PG17, cut['redo'], stop_redo)
+    low, high = timing['behind']['meter']['band']
+    got['in_band'] = low <= got['share'] < high
+    timing['behind']['at_copy'] = got
+    log(f"  load stopped: {got['share']:.2%} of pages changed since the cut"
+        f"{'' if got['in_band'] else f' (outside the {low:.1%}-{high:.0%} band)'}")
+    sql = CHANGED_ROWS.format(since=cut['redo'], upto=stop_redo)
+    src.ssh(f'{psql} -F , -c "SET work_mem = \'2GB\'" -c "{sql}" > /data/changed.tsv && '
+            f'{_psql(PG17, db="tpcc")} -F , -c "SELECT relfilenode, relname FROM pg_class WHERE relfilenode <> 0" '
+            f'> /data/relnames.tsv')
+    _stop(src, PG17, '/data/S')
+    started = time.time()
+    with ThreadPoolExecutor(1) as pool:
+        recv = pool.submit(dst.ssh, f'rm -rf /data/pc && mkdir -p /data/pc && '
+                                    f'python3 ~/pgd/bench/monitor/pipe.py recv {PAGECLASS_PORT} | tar -C /data/pc -xf -',
+                           timeout=3600)
+        time.sleep(3)
+        src.ssh(f'tar -C /data -cf - S/base S/global changed.tsv relnames.tsv | '
+                f'python3 ~/pgd/bench/monitor/pipe.py send {dst.ip} {PAGECLASS_PORT}', timeout=3600)
+        recv.result()
+    moved_s = round(time.time() - started, 1)
+    log(f'  the source\'s files on the destination in {moved_s:.0f} s; classifying …')
+    out = dst.ssh(f"python3 ~/pgd/bench/monitor/pageclass.py --src /data/pc/S --old /data/S --redo {cut['redo']} "
+                  f"--since {lsn0} --changed /data/pc/changed.tsv --names /data/pc/relnames.tsv "
+                  f"--out /data/pageclass.json", timeout=4 * 3600)
+    log('  ' + out.strip().splitlines()[-1])
+    dst.scp_from('/data/pageclass.json', lane_dir / 'pageclass.json')
+    report = json.loads((lane_dir / 'pageclass.json').read_text())
+    timing['pageclass'] = {'moved_s': moved_s, 'stop_redo': stop_redo}
+    return {'method': lane['method'], 'label': lane['label'], 'pageclass': report, 'timing': timing,
+            't0': marks['load_start'], 't1': time.time()}
 
 
 # ---- the cloud run --------------------------------------------------------------------------------------------
