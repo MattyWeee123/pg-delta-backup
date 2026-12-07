@@ -208,6 +208,13 @@ M2 when provable, else M1) until a held-out session (rule 15).
        measured increase.
      - **The rest is not explained.** It is mostly sys time and cycles, not instructions, on the receiver. The
        inferred cause is contention: both ends and both servers share 5 performance and 10 efficiency cores.
+   - Contention test December 7 (owner's yes). jobs 8 and jobs 2 on each side, interleaved in one session.
+     - **Result:** m1/off CPU is 1.180 with jobs 8 and 1.176 with jobs 2, so contention is ruled out.
+     - **Measured:** m1 sends its pages in 2.1 times as many runs (16,590 PAGE_DATA frames against 7,811), because
+       kept pages break up runs of sent ones. Leaf round trips and node plans are unchanged, and the catalog read
+       takes 37 ms.
+     - **Inferred:** the per-run overhead on both ends is the rest of the cost. Two remedies are open: coalescing
+       short gaps, or cheaper runs. A per-run profile would choose.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
    pre-registered from this run's numbers.
 8. **A held-out session** before any default changes (rule 15).
