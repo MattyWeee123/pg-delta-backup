@@ -1,0 +1,184 @@
+# Masked page comparison: correctness argument and build plan
+
+Written 2026-12-07, after the VM classification run `hdb50-lssd-pageclass`. Owner's yes to write it: Dec 7 ("Yes,
+write it"). Nothing here is built. Each step below still needs the owner's yes before it is built or run.
+
+## 1. The idea
+Today pgdelta reuses a destination page only when its bytes equal the source's. Many pages differ only in fields
+PostgreSQL never WAL-logs, or rewrites during replay: hints, command IDs, unused space. The masked comparison hashes
+each heap or btree page with those fields set to fixed values, on both sides, so such pages are reused instead of
+sent. Nothing changes on the server: no extension, no PostgreSQL 17 feature, no WAL summaries, no earlier pgdelta
+run, no particular backup tool. It works from any old copy of the same cluster (the requirement Ben gave on Nov 27:
+customers' old copies come from snapshots and third-party tools).
+
+## 2. What the VM run measured
+One run: 50 GB (480 warehouses), 16 local SSDs, one HammerDB user, the old copy a standby stopped at the cut, the
+load stopped at 6.83% of pages changed. Pages changed during a copy are excluded (no copy ran).
+
+| Rule for reusing a page | Pages sent | Share of pages | Data |
+|---|---|---|---|
+| Bytes equal (today) | 1,356,762 | 22.3% | 11.1 GB |
+| History-free mask (M1, section 4) | 509,725 | 8.4% | 4.2 GB |
+| M1 plus outcome hints (M2, section 5) | 381,700 | 6.3% | 3.1 GB |
+
+- 975,307 pages (16.0%) differ with no logged change since the cut: 2.6 times the pages that changed.
+- t_cid is in 82% of them; PD_PAGE_FULL with t_cid alone is 58%. The `stock` table holds 76%.
+- The classifier counted tuple padding and the btree cycle ID as "other", so M1's measured share is a slight
+  underestimate (245 pages are "other" in all).
+- Gates: the 9-case negative control passed on the VM's pages; 21 pages had an LSN past the cut that the WAL
+  summaries did not list, none the reverse.
+
+## 3. What the copy must guarantee
+The same bar as pg_basebackup: after recovery replays the WAL from the copy's start checkpoint to the end of the
+backup, the copy is a correct PostgreSQL cluster holding the source's data as of that point.
+
+pg_basebackup meets it with a fuzzy copy. Any page may be read at any moment during the copy, even torn, because
+`full_page_writes`, forced on during a backup, logs a full image of each page at its first change after the start
+checkpoint's redo point B, and replay overwrites the page with it.
+
+The masked comparison only changes which version of a page the copy holds when the page did not change after B:
+- **A page changed after B:** replay replaces it with the full image, whatever pgdelta kept. Nothing to argue.
+- **A page not changed after B:** pgdelta keeps the destination's version when the two are equal under the mask.
+  Sections 4 to 6 show that this version is as good as the source's.
+
+## 4. M1, the history-free mask (proposed default)
+Each field was checked against PostgreSQL's REL_17 source. Every one is masked by PostgreSQL's own
+`wal_consistency_checking` (heap_mask, btree_mask), which is PostgreSQL's list of fields in which a standby's page
+may differ from its primary's.
+
+| Field | Why it differs with no logged change | Why the destination's value is safe |
+|---|---|---|
+| PD_PAGE_FULL, PD_HAS_FREE_LINES (pd_flags 0x2, 0x1) | Set and cleared without WAL (bufmask.c: "they are just hints") | They only steer whether pruning or a search for a free line pointer is tried; the page itself is re-read when it is |
+| pd_prune_xid | Pruning clears it without WAL (bufmask.c: "it's like a hint-bit") | It only decides when opportunistic pruning is tried; pruning re-checks every tuple |
+| t_cid (cmin/cmax), bytes 8-11 of a heap tuple header | Replay writes FirstCommandId (heap_mask) | Read only when the tuple's xmin or xmax is the current transaction (heapam_visibility.c), which is never true on a copy: recovery ends every transaction. Every promoted standby already runs on replayed values |
+| Unused space between pd_lower and pd_upper (both must be equal) | Restoring a full-page image zeroes it; the primary leaves old bytes | Never read |
+| Padding after a tuple, up to MAXALIGN | Same | Never read |
+| btree btpo_cycleid and BTP_SPLIT_END | Replay zeroes them (btree_mask) | Used only by a VACUUM in progress to detect concurrent splits; none survives recovery |
+
+**Why "history-free":** none of these fields records whether a transaction committed or aborted, or whether a row
+is dead. Suppose the old copy's history diverged from the source's (an old primary after a failover, or a restored
+backup that was started on its own). Even then, a value in these fields cannot assert anything false about the
+source's data. So M1 needs nothing about where the old copy came from.
+
+**Everything else is compared byte for byte:** the LSN, the line pointers, every tuple's xmin, xmax, infomask,
+ctid and data, and the special space apart from the two btree fields. A kept page holds the same rows, index
+entries and transaction IDs as the source's.
+
+**Bit rot in an M1 field** cannot change a query's result, but it would fail the page checksum. So on clusters with
+checksums, the destination verifies the checksum of every page it keeps and fetches any that fail (step 4).
+
+## 5. M2, the outcome hints (only when provable)
+| Field | Why it differs | What it asserts |
+|---|---|---|
+| infomask HEAP_XMIN_COMMITTED, XMIN_INVALID, XMAX_COMMITTED, XMAX_INVALID (0x0100-0x0800) | Set by readers without WAL | That a transaction committed or aborted |
+| btree leaf LP_DEAD, BTP_HAS_GARBAGE | Set by _bt_killitems without WAL | That an index entry points to a row dead to everyone |
+
+These record facts about transaction outcomes. A fact recorded on the old copy is true on the source only if the
+old copy's history is a prefix of the source's.
+
+**Counter-example:** a transaction is in progress when the old copy splits off. The old copy then ends recovery on
+its own, treats the transaction as aborted and sets XMIN_INVALID, while on the source it commits. Keeping the old
+page hides a committed row. pg_rewind refuses to run without checksums or `wal_log_hints` for this reason
+(pg_rewind.c: "to prevent from data corruption that could occur because of hint bits").
+
+So pgdelta uses M2 only when all of these hold:
+- The old copy's pg_control state is "shut down in recovery": a stopped standby.
+- Its timeline is on the source's timeline history, and the timeline switch point is at or after the old copy's
+  end of WAL (the later of its checkpoint record's end and its minRecoveryPoint). This is pg_rewind's own
+  "no rewind required" test.
+- The cluster has data checksums. A flipped hint bit hides or shows a row, and only the checksum detects it.
+
+Otherwise pgdelta uses M1 alone. Nothing is forced on the user, and no particular source of the old copy is
+required.
+- **Passes:** the HA rebuild case where the stale copy is the old standby, as in the bench. Also a restored
+  backup that was kept as a standby.
+- **Falls back to M1:** an old primary after a failover, a crash-consistent snapshot, or a restore that was
+  started on its own.
+- **Residual risk:** a copy that ran as a primary on the source's timeline and was turned back into a standby
+  without a new timeline cannot be told apart. pg_rewind can't tell either: it reports "no rewind required" when
+  both are on the same timeline. Such a standby is already unsafe under PostgreSQL's own rules.
+
+## 6. What is not masked, and why
+Masking less than PostgreSQL never puts the copy at risk: a page that differs in an unmasked field is sent.
+- **The LSN.** Equal LSNs are how a logged change is detected without WAL summaries.
+- **PD_ALL_VISIBLE.** PostgreSQL masks it, but it is WAL-logged and must agree with the visibility map. A kept page
+  whose flag disagreed with a copied map bit would be inconsistent.
+- **The other infomask bits in PostgreSQL's HEAP_XACT_MASK (0xFFF0)**, such as lock bits, HEAP_COMBOCID and
+  HEAP_UPDATED. They are WAL-logged or replay-only, so any difference means the page is sent.
+- **The speculative-insertion ctid** and **heap LP_DEAD** (pruning logs it). Only btree leaves get M2's LP flags.
+- **Every page that is not a recognized heap or btree page:** FSM, VM, init forks, GIN, GiST, hash, BRIN, SP-GiST,
+  sequences, other table AMs, and btree metapages (pre-11 metapages keep data in the "unused" space). These are
+  compared byte for byte, as today.
+
+## 7. Failure modes
+| Risk | Handling |
+|---|---|
+| The old copy diverged | M1 is history-free; M2 only after the check in section 5 |
+| Bit rot in a masked field on the destination | The destination verifies the checksum of each page it keeps and fetches failures. Without checksums, M1 only (rot there cannot change results) |
+| Torn read on the source | As pg_basebackup: a page being written either changed after B (its full-page image replaces it) or carries only hint changes |
+| Page kind misidentified | The kind comes from the source's catalog (pg_class.relam; pg_relation_filenode for mapped catalogs) and is sent to the destination. Both pages must also pass sanity checks: pd_lower <= pd_upper <= pd_special, layout version 4, heap pd_special = 8192, btree special size 16 with btpo_cycleid <= MAX_BT_CYCLE_ID (0xFF7F, which PostgreSQL keeps below the hash and GiST page IDs so page kinds can be told apart) |
+| DDL during the copy (a new relfilenode) | Not in the map, so compared byte for byte |
+| AlloyDB Omni's on-disk format | Assumed to be PostgreSQL's heap and btree formats (Omni supports pg_basebackup and third-party physical backup tools); to confirm with Google. A page that fails the sanity checks is compared byte for byte |
+| Other PostgreSQL versions | Uses only long-stable heap and btree layouts and pg_control; nothing tied to one version |
+
+## 8. Build plan
+Each step lands with its tests before the next starts. Off by default (`--page-mask off|m1|auto`, where auto means
+M2 when provable, else M1) until a held-out session (rule 15).
+
+1. **Mask functions.**
+   - Implement `pgd_mask_page(page, kind, level)` in pgdelta/native.c. Apply it to a scratch copy of each page inside
+     the leaf loop (pgd_hmac_sha256_leaves), and in hashing.py's leaf()/leaves() for BLAKE2b and BLAKE3.
+   - Node and file digests are built from leaf digests (tree.py), so they follow unchanged. The source still sends the
+     raw page.
+   - Unit tests: one synthetic variant per masked field (must still match), and one per unmasked field: PD_ALL_VISIBLE,
+     HEAP_COMBOCID, frozen xmin hint bits, heap LP_DEAD, the LSN, the metapage, malformed pages (each must differ).
+     The 9-case control in bench/monitor/pageclass.py is the starting point.
+2. **Relation kinds.** In live mode the sender already connects to the source. For each database it reads
+   relfilenode to heap or btree, puts the map in the session header (protocol.py), and passes a kind per file to
+   both sides' leaf hashing. Unknown or new files are compared byte for byte.
+3. **History and checksum check (for M2).**
+   - The receiver reads the old copy's pg_control: state, timeline, checkpoint, minRecoveryPoint, checksum version.
+   - The sender gets the source's timeline history over the replication connection pgdelta already uses for WAL.
+   - The decision (M1 or M2, and why) is logged and reported in the run's result.
+4. **Destination checksum check.** While hashing, the receiver runs pgd_page_checksum on each page and forces a
+   mismatch for any page that fails, so it is fetched. Its CPU cost is measured in step 6.
+5. **Correctness gates and negative controls.**
+   - The bench's TPC-C consistency check and pg_amcheck stay on after every run.
+   - New oracle test: after recovery, every page of the copy must equal the source's (stopped at the same point)
+     under PostgreSQL's full heap_mask/btree_mask, and pg_checksums must pass.
+   - Negative control (a), a diverged old copy: a standby is promoted with a transaction in progress at the split,
+     hints are set on it, and the transaction commits on the source. The check must refuse M2, and the copy must
+     pass the oracle with M1.
+   - Negative control (b): a flipped hint bit on a checksummed copy must be fetched.
+6. **Local scale model (rule 13):** the local TPROC-C 7% run (20 warehouses), mask off against on. Measure pages
+   sent, hashing CPU, and the gates.
+7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
+   pre-registered from this run's numbers.
+8. **A held-out session** before any default changes (rule 15).
+
+Rough effort: steps 1-5 one to two days; the VM session about $3-5.
+
+**Predictions to register (inferred, not measured):**
+- At 7% changed, pages sent fall about 62% with M1 and 72% with M2 against mask off, less the pages changed during
+  the copy, which both send.
+- The copy's time falls by less, since both sides still read and hash every page.
+
+## 9. Open decisions for the owner
+- M1 by default with M2 only when provable, or M1 only.
+- Off by default until a held-out session.
+- Asking Google to confirm that Omni stores tables and btree indexes in PostgreSQL's page formats.
+
+## Sources
+PostgreSQL REL_17_STABLE:
+- src/backend/access/common/bufmask.c: mask_page_hint_bits, mask_unused_space, mask_lp_flags
+- src/backend/access/heap/heapam.c: heap_mask
+- src/backend/access/nbtree/nbtxlog.c: btree_mask
+- src/include/access/nbtree.h: MAX_BT_CYCLE_ID, BTP_* flags
+- src/include/access/htup_details.h: infomask bits
+- src/backend/access/heap/heapam_visibility.c: cmin/cmax read only for the current transaction
+- src/bin/pg_rewind/pg_rewind.c: the checksum or wal_log_hints requirement, the divergence test, the same-timeline
+  case
+- src/backend/storage/buffer/bufmgr.c: MarkBufferDirtyHint during recovery
+
+Measured: runs/hdb50-lssd-pageclass (lanes/pgdelta-inplace/pageclass.json); pre-registration and results in
+runs/_plans/hdb50-lssd-pageclass.prereg.md.
