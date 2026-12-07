@@ -118,7 +118,7 @@ Masking less than PostgreSQL never puts the copy at risk: a page that differs in
 | Torn read on the source | As pg_basebackup: a page being written either changed after B (its full-page image replaces it) or carries only hint changes |
 | Page kind misidentified | The kind comes from the source's catalog (pg_class.relam; pg_relation_filenode for mapped catalogs) and is sent to the destination. Both pages must also pass sanity checks: pd_lower <= pd_upper <= pd_special, layout version 4, heap pd_special = 8192, btree special size 16 with btpo_cycleid <= MAX_BT_CYCLE_ID (0xFF7F, which PostgreSQL keeps below the hash and GiST page IDs so page kinds can be told apart) |
 | DDL during the copy (a new relfilenode) | Not in the map, so compared byte for byte |
-| AlloyDB Omni's on-disk format | Assumed to be PostgreSQL's heap and btree formats (Omni supports pg_basebackup and third-party physical backup tools); to confirm with Google. A page that fails the sanity checks is compared byte for byte |
+| AlloyDB Omni's on-disk format | Checked on Omni 17.10.0 (arm64), Dec 7: Omni's own page decoder (pageinspect) agreed with ours on every field the mask uses, across 48,779 pages (2.75M tuple headers, 8,681 btree pages), with a 2-byte-shifted parse as the power check and single-field negative controls; every heap and btree page of 321 relations passed the sanity checks; Omni's pg_checksums found 0 bad blocks (runs/_plans/omni-page-format.md). Other Omni versions and x86 are not checked. A page that fails the sanity checks is compared byte for byte |
 | Other PostgreSQL versions | Uses only long-stable heap and btree layouts and pg_control; nothing tied to one version |
 
 ## 8. Build plan
@@ -166,7 +166,7 @@ Rough effort: steps 1-5 one to two days; the VM session about $3-5.
 ## 9. Open decisions for the owner
 - M1 by default with M2 only when provable, or M1 only.
 - Off by default until a held-out session.
-- Asking Google to confirm that Omni stores tables and btree indexes in PostgreSQL's page formats.
+- Omni: checked locally on 17.10.0 instead of asking Google (owner, Dec 7: "Let's just check it ourselves"); it passed. Before an Omni claim covers other versions, repeat the check on them.
 
 ## Sources
 PostgreSQL REL_17_STABLE:
