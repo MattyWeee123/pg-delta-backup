@@ -193,6 +193,13 @@ M2 when provable, else M1) until a held-out session (rule 15).
          direct check like this one.
 6. **Local scale model (rule 13):** the local TPROC-C 7% run (20 warehouses), mask off against on. Measure pages
    sent, hashing CPU, and the gates.
+   - Run December 7 (owner's yes). Input: the Dec 6 run's source and old copy, both cloned fresh for each run. Arms
+     off and m1, three runs each, sent as the bench's light lane sends (sha256, 8 jobs, hash-ahead, WAL streamed).
+     - **Pages sent:** 199,578 with off and 183,877 with m1 (0.921), matching the offline count exactly.
+     - **Gates:** all passed on every run (recovery, the oracle, pg_checksums, TPC-C consistency, pg_amcheck).
+     - **CPU, sender plus receiver:** +22% with m1, past the registered 15% bar. Wall time: +6.7%.
+     - **Inferred, not measured:** the mask is a separate pass that allocates and copies each whole run twice before
+       hashing, where step 1 above says to mask a per-page scratch copy inside the leaf loop.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
    pre-registered from this run's numbers.
 8. **A held-out session** before any default changes (rule 15).
