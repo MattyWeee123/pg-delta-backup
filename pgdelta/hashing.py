@@ -17,6 +17,8 @@ import hashlib
 import hmac
 import os
 
+from pgdelta import pagemask
+
 BLOCK = 8192
 NODE_BLOCKS = 128
 DIGEST_SIZE = 16
@@ -101,14 +103,24 @@ class Hasher:
             return state.digest()[:DIGEST_SIZE]
         return state.digest(length=DIGEST_SIZE) if self._blake3 else state.digest()
 
-    def leaf(self, page):
+    def leaf(self, page, mask=None):
+        """A page's digest; with `mask` (kind, level), of its canonical form (pgdelta.pagemask)."""
+        if mask is not None and len(page) == BLOCK:
+            page = pagemask.mask_run(page, *mask)
         state = self._leaf.copy()
         state.update(page)
         return self._digest(state)
 
-    def leaves(self, data, block):
+    def leaves(self, data, block, mask=None):
         """The leaf digests of each `block`-byte page of `data` (the last may be short), concatenated: one native
-        call for the run where pgdelta.native is built (sha256), else leaf() page by page."""
+        call for the run where pgdelta.native is built (sha256), else leaf() page by page. With `mask` (kind, level),
+        each whole page is hashed in its canonical form (pgdelta.pagemask); a short last piece is hashed as it is."""
+        if mask is not None and mask[0] != pagemask.NONE:
+            if block != BLOCK:
+                raise ValueError(f'masked leaves are {BLOCK}-byte pages, not {block}-byte blocks')
+            view = memoryview(data)
+            whole = len(view) - len(view) % BLOCK
+            data = pagemask.mask_run(view[:whole], *mask) + bytes(view[whole:])
         if self._native is not None and len(data):
             from pgdelta import native
             return native.hmac_sha256_leaves(self._native, self._leaf_key, data, block, DIGEST_SIZE)

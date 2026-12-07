@@ -14,6 +14,8 @@
  * pgd_send_runs: a file's runs of pages read, checked and written as PAGE_DATA frames in one call (the native send
  *   loop, December 1): reader threads fill a ring of buffers while the calling thread writes, so the sending
  *   thread never returns to Python between runs.
+ * pgd_mask_page, pgd_mask_run: the masked page comparison's canonical form of heap and btree pages (December 7;
+ *   pgdelta/pagemask.py is the reference and documents the rules).
  */
 #include <errno.h>
 #include <poll.h>
@@ -37,7 +39,7 @@ int SHA256_Init(SHA256_CTX *c);
 int SHA256_Update(SHA256_CTX *c, const void *data, size_t len);
 int SHA256_Final(unsigned char *md, SHA256_CTX *c);
 
-int pgd_version(void) { return 2; }
+int pgd_version(void) { return 3; }
 
 long pgd_hmac_sha256_leaves(const unsigned char *key, size_t key_len, const unsigned char *data, size_t len,
                             size_t block, unsigned char *out, size_t digest_size)
@@ -178,6 +180,115 @@ long pgd_checksum_pages(const unsigned char *data, size_t len, uint32_t first_bl
     return failures;
 }
 
+
+/* ---- The masked page comparison's canonical form (pgdelta/pagemask.py is the reference; same bytes) -------- */
+#define PGD_MASK_HEAP 1
+#define PGD_MASK_BTREE 2
+#define PGD_MAXALIGN(n) (((n) + 7u) & ~7u)
+
+static uint16_t mask_get16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t mask_get32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static void mask_put16(unsigned char *p, uint16_t v) { memcpy(p, &v, 2); }
+static void mask_put32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+
+static int mask_checks(const unsigned char *page, int kind)
+{
+    uint32_t lower, upper, special, k;
+    size_t i;
+
+    for (i = 0; i < BLCKSZ && !page[i]; i++)
+        ;
+    if (i == BLCKSZ)
+        return 0;
+    lower = mask_get16(page + 12);
+    upper = mask_get16(page + 14);
+    special = mask_get16(page + 16);
+    if (mask_get16(page + 18) != (BLCKSZ | 4) || lower < 24 || lower > upper || upper > special || special > BLCKSZ
+        || (lower - 24) % 4)
+        return 0;
+    if (kind == PGD_MASK_HEAP) {
+        if (special != BLCKSZ)
+            return 0;
+    } else if (kind == PGD_MASK_BTREE) {
+        if (special != BLCKSZ - 16)
+            return 0;
+        if ((mask_get16(page + special + 12) & (0x0004 | 0x0008 | 0x0010 | 0x0100)) || mask_get16(page + special + 14) > 0xFF7F)
+            return 0;
+    } else {
+        return 0;
+    }
+    for (k = 0; k < (lower - 24) / 4; k++) {
+        uint32_t w = mask_get32(page + 24 + 4 * k), off = w & 0x7FFF, flags = (w >> 15) & 3, len = w >> 17;
+        if (len == 0)
+            continue;
+        if (off < upper || off % 8 || off + PGD_MAXALIGN(len) > special)
+            return 0;
+        if (kind == PGD_MASK_HEAP && flags == 1 && len < 24)
+            return 0;
+    }
+    return 1;
+}
+
+/* One page in place: 1 masked, 0 left as it is (masking doesn't apply), -1 a bad level. */
+int pgd_mask_page(unsigned char *page, int kind, int level)
+{
+    uint32_t lower, upper, special, k;
+    int leaf = 0;
+
+    if (level != 1 && level != 2)
+        return -1;
+    if (!mask_checks(page, kind))
+        return 0;
+    lower = mask_get16(page + 12);
+    upper = mask_get16(page + 14);
+    special = mask_get16(page + 16);
+    mask_put16(page + 8, 0);                                              /* pd_checksum */
+    mask_put16(page + 10, mask_get16(page + 10) & ~(0x0001 | 0x0002));  /* PD_HAS_FREE_LINES, PD_PAGE_FULL */
+    mask_put32(page + 20, 0);                                             /* pd_prune_xid */
+    memset(page + lower, 0, upper - lower);                               /* unused space */
+    if (kind == PGD_MASK_BTREE)
+        leaf = mask_get16(page + special + 12) & 0x0001;                  /* BTP_LEAF */
+    for (k = 0; k < (lower - 24) / 4; k++) {
+        uint32_t w = mask_get32(page + 24 + 4 * k), off = w & 0x7FFF, flags = (w >> 15) & 3, len = w >> 17;
+        if (len)
+            memset(page + off + len, 0, PGD_MAXALIGN(len) - len);        /* padding */
+        if (kind == PGD_MASK_HEAP && flags == 1) {
+            uint16_t infomask = mask_get16(page + off + 20);
+            if (!(infomask & 0xC000))                                     /* not HEAP_MOVED: t_cid, not xvac */
+                mask_put32(page + off + 8, 0);
+            if (level >= 2) {
+                infomask &= ~(0x0400 | 0x0800);                           /* HEAP_XMAX_COMMITTED, _INVALID */
+                if ((infomask & 0x0300) != 0x0300)                        /* not HEAP_XMIN_FROZEN */
+                    infomask &= ~0x0300;
+                mask_put16(page + off + 20, infomask);
+            }
+        } else if (leaf && level >= 2 && flags == 3) {                    /* LP_DEAD -> LP_NORMAL */
+            mask_put32(page + 24 + 4 * k, (w & ~(3u << 15)) | (1u << 15));
+        }
+    }
+    if (kind == PGD_MASK_BTREE) {
+        uint16_t flags = mask_get16(page + special + 12) & ~0x0020;       /* BTP_SPLIT_END */
+        if (level >= 2)
+            flags &= ~0x0040;                                             /* BTP_HAS_GARBAGE */
+        mask_put16(page + special + 12, flags);
+        mask_put16(page + special + 14, 0);                               /* btpo_cycleid */
+    }
+    return 1;
+}
+
+/* `data` copied to `out` with each 8 KiB page in its canonical form: the number of pages masked, or -1. */
+long pgd_mask_run(const unsigned char *data, size_t len, unsigned char *out, int kind, int level)
+{
+    size_t offset;
+    long masked = 0;
+
+    if (len % BLCKSZ || (level != 1 && level != 2))
+        return -1;
+    memcpy(out, data, len);
+    for (offset = 0; offset < len; offset += BLCKSZ)
+        masked += pgd_mask_page(out + offset, kind, level);
+    return masked;
+}
 
 /* ---- The native send loop ----------------------------------------------------------------------------------- */
 #define FRAME_PAGE_DATA 6 /* pgdelta.protocol.PAGE_DATA */

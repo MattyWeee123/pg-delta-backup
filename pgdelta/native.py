@@ -21,7 +21,7 @@ import sysconfig
 SOURCE = Path(__file__).with_name('native.c')
 LIBRARY = Path(__file__).with_name('_native' + ('.dylib' if sys.platform == 'darwin' else '.so'))
 DISABLE_ENV = 'PGDELTA_NO_NATIVE'  # set to 1: the Python code paths only (tests compare the two)
-VERSION = 2  # 2: pgd_send_runs
+VERSION = 3  # 2: pgd_send_runs; 3: pgd_mask_page, pgd_mask_run
 BLCKSZ = 8192
 
 _library = None
@@ -82,6 +82,10 @@ def load():
     library.pgd_page_checksum.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     library.pgd_send_runs.restype = ctypes.c_int
     library.pgd_send_runs.argtypes = [ctypes.POINTER(SendJob)]
+    library.pgd_mask_page.restype = ctypes.c_int
+    library.pgd_mask_page.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    library.pgd_mask_run.restype = ctypes.c_long
+    library.pgd_mask_run.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     _library = library
     return library
 
@@ -109,6 +113,18 @@ def hmac_sha256_leaves(library, key, data, block, digest_size):
     del holder
     if done != count:
         raise RuntimeError(f'pgd_hmac_sha256_leaves hashed {done} pieces, not {count}')
+    return out.raw
+
+
+def mask_run(library, data, kind, level):
+    """`data` (whole 8 KiB pages) with each page in the masked comparison's canonical form (pgdelta.pagemask)."""
+    length = memoryview(data).nbytes
+    out = ctypes.create_string_buffer(length)
+    pointer, holder = _address(data)
+    done = library.pgd_mask_run(pointer, length, out, kind, level)
+    del holder
+    if done < 0:
+        raise ValueError(f'pgd_mask_run: {length} bytes are not whole pages, or level {level} is not 1 or 2')
     return out.raw
 
 
