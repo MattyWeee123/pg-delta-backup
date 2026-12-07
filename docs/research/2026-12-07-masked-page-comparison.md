@@ -215,6 +215,19 @@ M2 when provable, else M1) until a held-out session (rule 15).
        takes 37 ms.
      - **Inferred:** the per-run overhead on both ends is the rest of the cost. Two remedies are open: coalescing
        short gaps, or cheaper runs. A per-run profile would choose.
+   - Profile December 7 (owner's yes, then the Dec 7 mandate for data-justified optimization). Each side's own CPU
+     and its children's, plus 1 ms stack samples of each main process.
+     - **Measured:** 63% of m1's extra CPU is in the two main processes, mostly sys time. The per-run reads and writes
+       fell with m1. What rose was the receiver's fsync and the sender's hand-offs between reader threads and the
+       writer. Both scale with the number of runs.
+     - **Not optimized, by a bound from the VM data.** On the VM light lane (hdb50-lssd-light), the mask off sent
+       1,320,992 pages in 742,994 frames: at least 732,673 runs, under 2 pages each. With m1, runs can't exceed
+       pages sent, predicted at about 0.50 M (62% fewer). So m1 cuts runs there by at least 32%, where locally it
+       doubles them. The local runs average 25 pages, so a kept page splits one; on the VM it mostly removes one.
+       The bound fails only if M1 cuts pages sent there by under 44%.
+     - **The mask's own cost** (+16% on hashing a page) isn't optimized either. Inferred: on the VM light lane hashing
+       is the best-possible bound (8.44 s of a 20.15 s run), but single threads bind the run.
+     - Step 7 measures both.
 7. **One VM A/B** on the light lane: pgdelta with the mask off and on in one session. Predictions are
    pre-registered from this run's numbers.
 8. **A held-out session** before any default changes (rule 15).
