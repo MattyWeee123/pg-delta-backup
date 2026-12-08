@@ -311,12 +311,31 @@ class PageMasks(unittest.TestCase):
         with self.assertRaises(ValueError):  # two lanes need the restaging (local SSDs)
             config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**h, 'page_masks': ['m1'], 'receive_jobs': [8, 16]}})
 
+    def test_send_buffers(self):
+        h = self.CFG['hammerdb']
+        cfg = config.load({**self.CFG, 'hammerdb': {**h, 'page_masks': ['m1'], 'send_buffers': ['fresh', 'kept']}})
+        lanes = cfg.lanes()
+        self.assertEqual([(lane['id'], lane['page_mask'], lane['send_buffers']) for lane in lanes],
+                         [('pgdelta-inplace-m1-sbfresh', 'm1', 'fresh'), ('pgdelta-inplace-m1-sbkept', 'm1', 'kept')])
+        self.assertEqual(hammer.inplace_lanes(cfg.hammerdb), 2)
+        self.assertEqual([hammer._send_env(lane) for lane in lanes],
+                         ['PGDELTA_SEND_BUFFERS=fresh ', 'PGDELTA_SEND_BUFFERS=kept '])
+        self.assertEqual(hammer._send_env({'id': 'pgdelta-inplace'}), '')
+        self.assertIn('send buffers fresh', lanes[0]['label'])
+        self.assertEqual([step['id'] for step in steps.plan(cfg) if step['id'].startswith('restage')],
+                         ['restage:pgdelta-inplace-m1-sbkept'])
+        for bad in ([], ['fresh', 'fresh'], ['slab'], 'kept'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'send_buffers'):
+                config.load({**self.CFG, 'hammerdb': {**h, 'send_buffers': bad}})
+        with self.assertRaisesRegex(ValueError, 'send_buffers'):
+            config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**h, 'send_buffers': ['fresh', 'kept']}})
+
     def test_send_args(self):
         h = config.load(self.CFG).hammerdb
         off, m1 = (hammer._send_args(h, '10.0.0.3', '/pg', lane) for lane in config.load(self.CFG).lanes())
-        self.assertEqual(m1, off + ['--page-mask m1'])
-        self.assertNotIn('--page-mask', ' '.join(off))
-        self.assertEqual(hammer._send_args(h, '10.0.0.3', '/pg', {'id': 'pgdelta-inplace'}), off)  # as before
+        self.assertEqual(off[-1], '--page-mask off')  # given, so the lane doesn't follow pgdelta's default
+        self.assertEqual(m1, off[:-1] + ['--page-mask m1'])
+        self.assertEqual(hammer._send_args(h, '10.0.0.3', '/pg', {'id': 'pgdelta-inplace'}), off)
         self.assertIn('--hash sha256', ' '.join(hammer._send_args({**h, 'pgdelta_hash': 'sha256'}, 'x', '/pg', {})))
 
     def test_restage(self):
@@ -379,6 +398,69 @@ class PageMasks(unittest.TestCase):
         self.assertEqual(lanes, ['lane:pgdelta-inplace-off', ('ran', 'off'), 'restage:pgdelta-inplace-m1', 'restaged',
                                  'lane:pgdelta-inplace-m1', ('ran', 'm1')])
         self.assertEqual(set(facts['lanes']), {'pgdelta-inplace-off', 'pgdelta-inplace-m1'})
+
+
+class CodeAtLaunch(unittest.TestCase):
+    """The code the VMs run is packed at launch, before any VM exists (held-out cell HB, Dec 7: an edit made while
+    its VMs started reached them), its hash is logged, and the tarball is gone when the session ends."""
+
+    def test_packed_before_the_vms_and_removed_after(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        order, said = [], []
+
+        def pack(path):
+            order.append('pack')
+            Path(path).write_bytes(b'code')
+
+        def gcloud(*args, check=True):
+            order.append(' '.join(args[:3]))
+            if args[:3] == ('compute', 'instances', 'create'):
+                raise RuntimeError('stop here')
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        cfg = config.load(PageMasks.CFG)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gcp, '_code_tarball', side_effect=pack), \
+                mock.patch.object(gcp, 'gcloud', side_effect=gcloud), \
+                mock.patch.object(hammer, 'check_snapshot', return_value={}):
+            with self.assertRaisesRegex(RuntimeError, 'stop here'):
+                hammer.run(cfg, Path(tmp), log=said.append)
+            self.assertFalse(Path(tmp, 'code.tgz').exists())
+        self.assertEqual(order[0], 'pack')
+        self.assertIn('compute instances create', order)
+        self.assertIn('compute instances delete', order)  # the VMs it tried to create are deleted
+        self.assertTrue(any(line.startswith('code packed at launch: sha256 ') for line in said), said)
+
+
+class DeleteVMs(unittest.TestCase):
+    def test_a_refused_delete_is_named(self):
+        """An expired sign-in made every delete fail while the log said nothing; now each VM left running is named."""
+        import subprocess
+        from unittest import mock
+
+        def fake(*args, check=True, timeout=None):
+            name = args[3]
+            if name == 'b':
+                return subprocess.CompletedProcess(args, 1, '', 'ERROR: (gcloud.compute.instances.delete) Reauthentication failed.\nmore')
+            if name == 'c':
+                raise subprocess.TimeoutExpired('gcloud', 5)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        logged = []
+        vms = [SimpleNamespace(name=n, zone='us-central1-a') for n in 'abc']
+        with mock.patch.object(gcp, 'gcloud', side_effect=fake):
+            left = gcp.delete_vms(vms, logged.append)
+        self.assertEqual(left, ['b', 'c'])
+        self.assertEqual(len(logged), 2)
+        self.assertIn('VM NOT DELETED, still running: b (ERROR: (gcloud.compute.instances.delete) Reauthentication failed.)', logged[0])
+        self.assertIn('gcloud compute instances delete b --zone us-central1-a --quiet', logged[0])
+        self.assertIn('still running: c', logged[1])
+        with mock.patch.object(gcp, 'gcloud', return_value=subprocess.CompletedProcess([], 0, '', '')):
+            logged.clear()
+            self.assertEqual(gcp.delete_vms(vms, logged.append, zone='z'), [])
+        self.assertEqual(logged, [])
 
 
 class LocalSSD(unittest.TestCase):

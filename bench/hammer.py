@@ -48,6 +48,7 @@ Snapshot runs (DEFAULTS['snapshot'], agreed November 27-28, 2026; snap_session):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -103,7 +104,12 @@ DEFAULTS = {
     'receive_jobs': None,     # pgdelta receive's --jobs, one lane each (with each page mask), as page_masks; None:
                               # pgdelta_jobs, one lane. The sender keeps pgdelta_jobs (its workers share the source
                               # with the load)
+    'send_buffers': None,     # the sender's PGDELTA_SEND_BUFFERS, one lane each (with each mask and receiver job count),
+                              # as page_masks: fresh allocates the native send loop's slots each batch, kept (pgdelta's
+                              # default since Dec 7) reuses one slab (runs/_plans/vm-send-buffers.prereg.md); None: one
+                              # lane, pgdelta's default
 }
+SEND_BUFFERS = ('fresh', 'kept')
 PAGE_MASKS = ('off', 'm1')  # m2 is refused by pgdelta until its history check exists
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
@@ -190,12 +196,20 @@ def options(given: dict | None) -> dict:
             raise ValueError('hammerdb: receive_jobs is null or a list of different positive whole numbers')
         if out['snapshot'] is None or out['pageclass']:
             raise ValueError('hammerdb: receive_jobs needs a snapshot run that copies (not pageclass)')
+    bufs = out['send_buffers']
+    if bufs is not None:
+        if (not isinstance(bufs, list) or not bufs or len(set(bufs)) != len(bufs)
+                or any(b not in SEND_BUFFERS for b in bufs)):
+            raise ValueError(f'hammerdb: send_buffers is null or a list of different values from {SEND_BUFFERS}')
+        if out['snapshot'] is None or out['pageclass']:
+            raise ValueError('hammerdb: send_buffers needs a snapshot run that copies (not pageclass)')
     return out
 
 
 def inplace_lanes(h) -> int:
-    """How many pgdelta-in-place lanes a snapshot run has: one per page mask and receiver job count."""
-    return len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
+    """How many pgdelta-in-place lanes a snapshot run has: one per page mask, receiver job count and send buffers."""
+    return (len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
+            * len(h.get('send_buffers') or [None]))
 
 
 # ---- the HammerDB driver ---------------------------------------------------------------------------------------
@@ -621,7 +635,8 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
         path.with_suffix('.receiver.stderr').write_text(said)
         raise RuntimeError(f'the pgdelta receiver never started listening: {said.strip()[-400:]}')
     send = _send_args(h, dst.ip, src_bin, lane)
-    command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {mon.pyspy('source', lane_id)}python3 -m pgdelta send "
+    command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {_send_env(lane)}{mon.pyspy('source', lane_id)}"
+               f"python3 -m pgdelta send "
                f"{' '.join(send)}; rc=$?; echo T1 $(date +%s.%N) >&2; exit $rc")
     sender = src.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     err = []
@@ -661,13 +676,19 @@ def _receive_args(h, target, inplace, upgrade, src_ip, lane) -> list:
         + [f"--wal-conn 'host={src_ip} user=postgres'", f'--pg-receivewal {PG17}/pg_receivewal']  # WAL streamed
 
 
+def _send_env(lane) -> str:
+    """The sender's environment for a lane with hammerdb.send_buffers (py-spy passes it on), else nothing."""
+    return f"PGDELTA_SEND_BUFFERS={lane['send_buffers']} " if lane.get('send_buffers') else ''
+
+
 def _send_args(h, dst_ip, src_bin, lane) -> list:
-    """pgdelta send's arguments for a live lane; --page-mask only for a lane with a mask (hammerdb.page_masks)."""
+    """pgdelta send's arguments for a live lane; --page-mask always given (hammerdb.page_masks; off unless the lane
+    names one), so a lane doesn't follow pgdelta's default (m1 for a live source since Dec 7)."""
     return ['--source /data/S', '--source-kind live', "--pg-conn 'host=/tmp user=postgres dbname=postgres'",
             f'--psql {src_bin}/psql', '--checkpoint fast', f'--pg-controldata {src_bin}/pg_controldata',
             f'--connect {dst_ip}:{engine.PORT}', f'--jobs {h["pgdelta_jobs"]}', f'--hash {h["pgdelta_hash"]}',
             '--hash-ahead 64G', '--read-ahead 8', '--events -', '--stats-json /data/send.json'] \
-        + ([f"--page-mask {lane['page_mask']}"] if lane.get('page_mask', 'off') != 'off' else [])
+        + [f"--page-mask {lane.get('page_mask', 'off')}"]
 
 
 def check_copy(vm, target, checks, pgbin):
@@ -1302,6 +1323,12 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
                          '--labels', labels, '--format=json', check=False)
         vm.ip = created_ip(gcp.gcloud, vm, out, log)
 
+    # The code is packed now, at launch, so an edit to this checkout while the VMs start can't reach them (Dec 7:
+    # held-out cell HB's VMs got a --page-mask default edited minutes after its launch, so its off lane ran m1).
+    tarball = run_dir / 'code.tgz'
+    gcp._code_tarball(tarball)
+    facts['code_sha256'] = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    log(f"code packed at launch: sha256 {facts['code_sha256'][:12]}")
     try:
         if snap:
             facts['snapshot'] = check_snapshot(snap, cfg, gcp.gcloud)
@@ -1319,8 +1346,6 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
                     raise RuntimeError(f'{vm.name}: ssh never became ready')
         log('installing PostgreSQL, the code and HammerDB …')
         with step('install'):
-            tarball = run_dir / 'code.tgz'
-            gcp._code_tarball(tarball)
             pg18 = h['case'] == 'upgrade'
 
             def install(vm):
@@ -1334,7 +1359,6 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
 
             with ThreadPoolExecutor(3) as pool:
                 list(pool.map(install, (src, dst, drv)))
-            tarball.unlink()
             facts['image_digest'] = drv.ssh(f"sudo docker image inspect {h['image']} --format '{{{{index .RepoDigests 0}}}}'",
                                             check=False).strip()
         driver = Driver(drv.ssh, '$HOME/pgd/benchmarks/workloads/hammerdb', vm=drv)
@@ -1343,11 +1367,11 @@ def run(cfg: RunConfig, run_dir: Path, log=print, keep: bool = False, steps=None
         facts['vms'] = {'source': src.name, 'destination': dst.name, 'driver': drv.name, 'zones': cfg.zones}
         return facts
     finally:
+        tarball.unlink(missing_ok=True)
         if created and not keep:
             log('deleting the VMs …')
-            with step('delete'), ThreadPoolExecutor(3) as pool:
-                list(pool.map(lambda vm: gcp.gcloud('compute', 'instances', 'delete', vm.name, '--zone', vm.zone,
-                                                    '--quiet', check=False), created))
+            with step('delete'):
+                facts['vms_left_running'] = gcp.delete_vms(created, log)
         elif steps:
             steps.skip('delete')
         if mon.on and facts.get('lane_ends'):

@@ -130,10 +130,8 @@ printf '{hba}' >> /data/S/pg_hba.conf""")
     finally:
         if ready:
             log('deleting the VMs (the snapshot is saved) …')
-            with ThreadPoolExecutor(2) as pool:
-                list(pool.map(lambda vm: gcp.gcloud('compute', 'instances', 'delete', vm.name, '--zone', zone,
-                                                    '--quiet', check=False), created))
-            log('VMs deleted')
+            if not gcp.delete_vms(created, log, zone=zone):
+                log('VMs deleted')
         elif created:
             log(f'NOT deleting the VMs: no snapshot is saved yet. They are {", ".join(vm.name for vm in created)} '
                 f'in {zone}; the data is on {src.name}-data at /data/S.')

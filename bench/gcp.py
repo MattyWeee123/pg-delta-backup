@@ -48,6 +48,26 @@ def gcloud(*args, check=True, timeout=None) -> subprocess.CompletedProcess:
     return subprocess.run(['gcloud', *map(str, args)], capture_output=True, text=True, check=check, timeout=timeout)
 
 
+def delete_vms(vms, log, zone=None) -> list:
+    """Delete the VMs at once; any delete gcloud refuses is logged by name with the command to finish it by hand
+    (an expired sign-in once left a whole session's VMs running). Returns the names left running."""
+    def delete(vm):
+        z = zone or vm.zone
+        try:
+            out = gcloud('compute', 'instances', 'delete', vm.name, '--zone', z, '--quiet', check=False)
+        except Exception as e:  # gcloud missing or hung: the VM is still running
+            return vm.name, z, str(e)
+        reason = (out.stderr or '').strip().splitlines()
+        return (vm.name, z, reason[0] if reason else f'exit {out.returncode}') if out.returncode else None
+
+    with ThreadPoolExecutor(max(1, len(vms))) as pool:
+        left = [r for r in pool.map(delete, vms) if r]
+    for name, z, reason in left:
+        log(f'VM NOT DELETED, still running: {name} ({reason}); '
+            f'delete it by hand: gcloud compute instances delete {name} --zone {z} --quiet')
+    return [name for name, _, _ in left]
+
+
 def _quotas(region: str) -> dict:
     out = gcloud('compute', 'regions', 'describe', region, '--format=json(quotas)')
     quotas = {q['metric']: (q['usage'], q['limit']) for q in json.loads(out.stdout).get('quotas', [])}
@@ -338,10 +358,9 @@ printf 'host all all {dst.ip}/32 trust\\nhost replication all {dst.ip}/32 trust\
     finally:
         if created and not keep:
             log('deleting the VMs …')
-            with step('delete'), ThreadPoolExecutor(2) as pool:
-                list(pool.map(lambda vm: gcloud('compute', 'instances', 'delete', vm.name, '--zone', vm.zone,
-                                                '--quiet', check=False), created))
-            facts['vms']['deleted'] = True
+            with step('delete'):
+                left = delete_vms(created, log)
+            facts['vms']['deleted'] = not left
         elif steps:
             steps.skip('delete')
         if mon.on and lane_ends:
