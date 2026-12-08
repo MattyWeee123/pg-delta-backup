@@ -104,12 +104,7 @@ DEFAULTS = {
     'receive_jobs': None,     # pgdelta receive's --jobs, one lane each (with each page mask), as page_masks; None:
                               # pgdelta_jobs, one lane. The sender keeps pgdelta_jobs (its workers share the source
                               # with the load)
-    'send_buffers': None,     # the sender's PGDELTA_SEND_BUFFERS, one lane each (with each mask and receiver job count),
-                              # as page_masks: fresh allocates the native send loop's slots each batch, kept (pgdelta's
-                              # default since Dec 7) reuses one slab (runs/_plans/vm-send-buffers.prereg.md); None: one
-                              # lane, pgdelta's default
 }
-SEND_BUFFERS = ('fresh', 'kept')
 PAGE_MASKS = ('off', 'm1')  # m2 is refused by pgdelta until its history check exists
 SNAPSHOT = re.compile(r'^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')
 PASSWORD = 'pgd-hammer'  # the throwaway cluster's superuser password; HammerDB's scripts refuse an empty one
@@ -196,20 +191,12 @@ def options(given: dict | None) -> dict:
             raise ValueError('hammerdb: receive_jobs is null or a list of different positive whole numbers')
         if out['snapshot'] is None or out['pageclass']:
             raise ValueError('hammerdb: receive_jobs needs a snapshot run that copies (not pageclass)')
-    bufs = out['send_buffers']
-    if bufs is not None:
-        if (not isinstance(bufs, list) or not bufs or len(set(bufs)) != len(bufs)
-                or any(b not in SEND_BUFFERS for b in bufs)):
-            raise ValueError(f'hammerdb: send_buffers is null or a list of different values from {SEND_BUFFERS}')
-        if out['snapshot'] is None or out['pageclass']:
-            raise ValueError('hammerdb: send_buffers needs a snapshot run that copies (not pageclass)')
     return out
 
 
 def inplace_lanes(h) -> int:
-    """How many pgdelta-in-place lanes a snapshot run has: one per page mask, receiver job count and send buffers."""
-    return (len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
-            * len(h.get('send_buffers') or [None]))
+    """How many pgdelta-in-place lanes a snapshot run has: one per page mask and receiver job count."""
+    return len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
 
 
 # ---- the HammerDB driver ---------------------------------------------------------------------------------------
@@ -635,8 +622,7 @@ def _pgdelta_live(cfg, h, src, dst, path, lane, mon, src_bin, target=None):
         path.with_suffix('.receiver.stderr').write_text(said)
         raise RuntimeError(f'the pgdelta receiver never started listening: {said.strip()[-400:]}')
     send = _send_args(h, dst.ip, src_bin, lane)
-    command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {_send_env(lane)}{mon.pyspy('source', lane_id)}"
-               f"python3 -m pgdelta send "
+    command = (f"cd ~/pgd && echo T0 $(date +%s.%N) >&2; {mon.pyspy('source', lane_id)}python3 -m pgdelta send "
                f"{' '.join(send)}; rc=$?; echo T1 $(date +%s.%N) >&2; exit $rc")
     sender = src.popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     err = []
@@ -674,11 +660,6 @@ def _receive_args(h, target, inplace, upgrade, src_ip, lane) -> list:
             '--fsync worker', '--prefetch-basis off'] + (['--in-place'] if inplace else []) \
         + (['--reuse-any-basis'] if upgrade else []) \
         + [f"--wal-conn 'host={src_ip} user=postgres'", f'--pg-receivewal {PG17}/pg_receivewal']  # WAL streamed
-
-
-def _send_env(lane) -> str:
-    """The sender's environment for a lane with hammerdb.send_buffers (py-spy passes it on), else nothing."""
-    return f"PGDELTA_SEND_BUFFERS={lane['send_buffers']} " if lane.get('send_buffers') else ''
 
 
 def _send_args(h, dst_ip, src_bin, lane) -> list:

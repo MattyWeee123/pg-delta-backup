@@ -311,25 +311,6 @@ class PageMasks(unittest.TestCase):
         with self.assertRaises(ValueError):  # two lanes need the restaging (local SSDs)
             config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**h, 'page_masks': ['m1'], 'receive_jobs': [8, 16]}})
 
-    def test_send_buffers(self):
-        h = self.CFG['hammerdb']
-        cfg = config.load({**self.CFG, 'hammerdb': {**h, 'page_masks': ['m1'], 'send_buffers': ['fresh', 'kept']}})
-        lanes = cfg.lanes()
-        self.assertEqual([(lane['id'], lane['page_mask'], lane['send_buffers']) for lane in lanes],
-                         [('pgdelta-inplace-m1-sbfresh', 'm1', 'fresh'), ('pgdelta-inplace-m1-sbkept', 'm1', 'kept')])
-        self.assertEqual(hammer.inplace_lanes(cfg.hammerdb), 2)
-        self.assertEqual([hammer._send_env(lane) for lane in lanes],
-                         ['PGDELTA_SEND_BUFFERS=fresh ', 'PGDELTA_SEND_BUFFERS=kept '])
-        self.assertEqual(hammer._send_env({'id': 'pgdelta-inplace'}), '')
-        self.assertIn('send buffers fresh', lanes[0]['label'])
-        self.assertEqual([step['id'] for step in steps.plan(cfg) if step['id'].startswith('restage')],
-                         ['restage:pgdelta-inplace-m1-sbkept'])
-        for bad in ([], ['fresh', 'fresh'], ['slab'], 'kept'):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'send_buffers'):
-                config.load({**self.CFG, 'hammerdb': {**h, 'send_buffers': bad}})
-        with self.assertRaisesRegex(ValueError, 'send_buffers'):
-            config.load({**self.CFG, 'local_ssds': 0, 'hammerdb': {**h, 'send_buffers': ['fresh', 'kept']}})
-
     def test_send_args(self):
         h = config.load(self.CFG).hammerdb
         off, m1 = (hammer._send_args(h, '10.0.0.3', '/pg', lane) for lane in config.load(self.CFG).lanes())

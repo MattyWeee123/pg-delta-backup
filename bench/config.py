@@ -128,8 +128,8 @@ class RunConfig:
                     raise ValueError('a snapshot run has one lane per method (each uses up the old copy)')
                 from bench.hammer import inplace_lanes
                 if inplace_lanes(self.hammerdb) > 1 and (self.methods != ['pgdelta-inplace'] or not self.local_ssds):
-                    raise ValueError('several hammerdb.page_masks, receive_jobs or send_buffers stage the saved '
-                                     'database afresh for each lane: pgdelta-inplace alone, on local SSDs')
+                    raise ValueError('several hammerdb.page_masks or receive_jobs stage the saved database afresh for '
+                                     'each lane: pgdelta-inplace alone, on local SSDs')
                 if self.hammerdb.get('pageclass') and self.methods != ['pgdelta-inplace']:
                     raise ValueError('hammerdb.pageclass classifies the old copy the standby kept: methods must be '
                                      '["pgdelta-inplace"] alone')
@@ -162,15 +162,13 @@ class RunConfig:
         labels = {'pg_basebackup': 'pg_basebackup (copies everything)', **LABELS}
         out = []
         h = (self.hammerdb or {}) if self.workload == 'hammerdb' else {}
-        masks, jobs, bufs = h.get('page_masks', ['off']), h.get('receive_jobs'), h.get('send_buffers')
+        masks, jobs = h.get('page_masks', ['off']), h.get('receive_jobs')
         for method in sorted(self.methods, key=METHODS.index):
-            if method == 'pgdelta-inplace' and (masks != ['off'] or jobs or bufs):  # hammerdb.page_masks, ...
-                out += [{'id': f'{method}-{m}' + (f'-rj{j}' if j else '') + (f'-sb{b}' if b else ''), 'method': method,
-                         'repeat': 1, 'page_mask': m, **({'receive_jobs': j} if j else {}),
-                         **({'send_buffers': b} if b else {}),
-                         'label': f'{labels[method]} · page mask {m}' + (f' · receiver jobs {j}' if j else '')
-                                  + (f' · send buffers {b}' if b else '')}
-                        for m in masks for j in (jobs or [None]) for b in (bufs or [None])]
+            if method == 'pgdelta-inplace' and (masks != ['off'] or jobs):  # hammerdb.page_masks, receive_jobs
+                out += [{'id': f'{method}-{m}' + (f'-rj{j}' if j else ''), 'method': method, 'repeat': 1, 'page_mask': m,
+                         **({'receive_jobs': j} if j else {}),
+                         'label': f'{labels[method]} · page mask {m}' + (f' · receiver jobs {j}' if j else '')}
+                        for m in masks for j in (jobs or [None])]
                 continue
             for k in range(1, self.repeats + 1):
                 suffix = f' · run {k}' if self.repeats > 1 else ''
