@@ -289,7 +289,7 @@ def _source_kind_option(parser):
                              'load for 30 s and lost 27.5 s of work, spread ran it half short for 4.5 minutes and '
                              'lost 51.8 s). pg_basebackup defaults to spread (default: '
                              f'{live.DEFAULT_CHECKPOINT})')
-    parser.add_argument('--page-mask', choices=PAGE_MASKS, default='off',
+    parser.add_argument('--page-mask', choices=PAGE_MASKS,
                         help='--source-kind live: compare heap and btree pages with their unlogged hint fields '
                              'masked (m1: the checksum, PD_PAGE_FULL and PD_HAS_FREE_LINES, pd_prune_xid, unused '
                              'space and padding, heap t_cid, the btree cycle id and BTP_SPLIT_END; never the LSN), '
@@ -297,8 +297,9 @@ def _source_kind_option(parser):
                              'The relation kinds are read from each database\'s catalog after pg_backup_start; '
                              'every other file is compared byte for byte. Where the source has data checksums, '
                              'the receiver checks each masked page of B as it hashes it, and one that fails is sent '
-                             '(docs/research/2026-12-07-masked-page-comparison.md). Off until a held-out run '
-                             '(default: %(default)s)')
+                             '(docs/research/2026-12-07-masked-page-comparison.md). The default is m1 for '
+                             '--source-kind live, after held-out VM sessions at 50 and 500 GB under a heavy TPROC-C '
+                             'load; other source kinds can only be off')
 
 
 def _tls_options(parser, peer):
@@ -607,7 +608,15 @@ def _sender_kwargs(args, identity):
             'checkpoint': args.checkpoint or live.DEFAULT_CHECKPOINT,
             'subpage': getattr(args, 'subpage', False), 'read_ahead': _read_ahead(args),
             'hash_ahead': getattr(args, 'hash_ahead', 0), 'events': getattr(args, 'events', None),
-            'page_mask': PAGE_MASKS[getattr(args, 'page_mask', 'off')]}
+            'page_mask': PAGE_MASKS[_page_mask(args)]}
+
+
+def _page_mask(args):
+    """--page-mask as given; unset, m1 for --source-kind live (the held-out sessions, Dec 7) and off otherwise."""
+    mask = getattr(args, 'page_mask', None)
+    if mask is None:
+        return 'm1' if getattr(args, 'source_kind', None) == 'live' else 'off'
+    return mask
 
 
 def _read_ahead(args):
@@ -626,7 +635,7 @@ def _source_identity(args):
         raise InvalidInput('--live-timeout is for --source-kind live')
     if args.source_kind != 'live' and args.checkpoint is not None:
         raise InvalidInput('--checkpoint is for --source-kind live')
-    if args.source_kind != 'live' and getattr(args, 'page_mask', 'off') != 'off':
+    if args.source_kind != 'live' and getattr(args, 'page_mask', None) not in (None, 'off'):
         raise InvalidInput('--page-mask is for --source-kind live')
     if args.source_kind == 'datadir':
         if not args.pg_controldata:

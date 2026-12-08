@@ -936,6 +936,10 @@ class StubSessionTests(StubServerTestCase):
         stats = json.loads(stats_path.read_text())
         self.assertEqual((stats['source_kind'], stats['live']['wal_segments']), ('live', 2))
         self.assertEqual(stats['live']['timeout_seconds'], live.DEFAULT_TIMEOUT)
+        # --page-mask unset: m1, the default for a live source; the stub's one database has no heap or btree file.
+        self.assertEqual((stats['page_mask']['level'], stats['page_mask']['files']), (1, 0))
+        self.assertEqual(stats['page_mask']['catalog']['databases'],
+                         [{'oid': 5, 'name': 'postgres', 'heap': 0, 'btree': 0}])
         self.assertNotIn('WARNING', result.stderr)
         # The broken variant: a loud warning before and after, and exit 4, though the receiver published.
         stats_path.unlink()
