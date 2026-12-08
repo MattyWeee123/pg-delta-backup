@@ -251,7 +251,20 @@ M2 when provable, else M1) until a held-out session (rule 15).
        send loop slowed.
      - **Not changed:** the job count, or the receiver's per-page work. Removing the mask's cost there (about 1.4 s
        of hashing) would save at most about 3% of the copy.
-8. **A held-out session** before any default changes (rule 15).
+8. **A held-out session** before any default changes (rule 15). Done December 7: two cells under a heavy TPROC-C
+   load (256 users, 16 local SSDs), nothing about m1 tuned on them, the rule fixed beforehand (pages m1/off ≤ 1.00
+   and copy time ≤ 1.05, every gate passed):
+   - **50 GB:** pages 0.882, copy time 0.947 (6.1 s saved of 115 s).
+   - **500 GB** (the third try: the first ran m1 in both lanes, after an edit of mine reached its VMs; the second lost
+     its gcloud sign-in): pages 0.604, copy time 0.903 (501 s to 453 s). The m1 lane started with fewer pages
+     changed (23.0% against 26.7%); per page changed, pages are 0.700, and the time effect alone is about 0.92-0.93
+     (inferred from two m1 lanes of the first try).
+   - Every copy recovered and passed TPC-C consistency and pg_amcheck; no masked page of B failed its checksum.
+   - **Not predicted:** frames rose 1.5-1.9×, since masked pages break the runs of changed pages.
+   - **So m1 became the default `--page-mask` for live sources** (f9f37f3). Other source kinds stay off.
+   - **The same cell, a separate lever:** keeping the native send loop's buffers across batches cut its readers'
+     time 56%, but the copy tied (0.982) with source CPU 0.973, and the rule reverted it. Under this load postgres
+     takes the CPU pgdelta frees, and the backup start's checkpoint, about half the copy, is untouched.
 
 Rough effort: steps 1-5 one to two days; the VM session about $3-5.
 
@@ -262,7 +275,7 @@ Rough effort: steps 1-5 one to two days; the VM session about $3-5.
 
 ## 9. Open decisions for the owner
 - M1 by default with M2 only when provable, or M1 only.
-- Off by default until a held-out session.
+- ~~Off by default until a held-out session.~~ Settled December 7: the held-out session passed, and m1 is the default for live sources.
 - Omni: checked locally on 17.10.0 instead of asking Google (owner, Dec 7: "Let's just check it ourselves"); it passed. Before an Omni claim covers other versions, repeat the check on them.
 
 ## Sources
