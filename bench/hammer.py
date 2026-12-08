@@ -199,6 +199,14 @@ def inplace_lanes(h) -> int:
     return len(h.get('page_masks') or ['off']) * len(h.get('receive_jobs') or [None])
 
 
+def restages(cfg) -> bool:
+    """Whether each later lane of a snapshot run starts from the saved database staged afresh on both VMs: on
+    local SSDs (the snapshot's disk stays mounted to copy from) with more than one lane, so every lane, pg_basebackup's
+    included, copies the same database from the same state. Elsewhere the lanes share the session's one staging."""
+    return bool(cfg.workload == 'hammerdb' and (cfg.hammerdb or {}).get('snapshot') and cfg.local_ssds
+                and len(cfg.lanes()) > 1)
+
+
 # ---- the HammerDB driver ---------------------------------------------------------------------------------------
 
 class Driver:
@@ -953,7 +961,8 @@ def snap_session(cfg: RunConfig, src, dst, driver: Driver, run_dir: Path, log=pr
                  live: Live | None = None) -> dict:
     """A snapshot run (h['snapshot']; see the module's docstring) once the VMs exist with PostgreSQL installed and
     both data disks restored from the snapshot (/data/S, stopped cleanly). The lanes run in this order, each on
-    the same schedule (_snap_lane): pgdelta in place (on the restored copy itself), then pg_basebackup. The
+    the same schedule (_snap_lane): pgdelta in place (on the restored copy itself), then pg_basebackup. On local
+    SSDs both VMs are staged afresh from the saved database before each later lane (restages); elsewhere the
     source keeps running between them and isn't reset (there is no second pristine copy). `live` (bench/live.py)
     tells the viewer what each lane is doing."""
     from bench import gcp as gcp_module
@@ -1044,7 +1053,7 @@ def _snap_session(cfg, h, src, dst, driver, run_dir, log, step, mon, gcp, truste
     facts['start_lsn'] = start_lsn
     try:
         for index, lane in enumerate(sorted(cfg.lanes(), key=lambda lane: lane['method'] != 'pgdelta-inplace')):
-            if index and inplace_lanes(h) > 1:  # every lane from the same saved database (config.py checks)
+            if index and restages(cfg):  # every lane from the same saved database
                 with step('restage:' + lane['id']):
                     _stop(src, PG17, '/data/S', check=False)
                     facts.setdefault('restage', {})[lane['id']] = _restage(src, dst, trusted, h, log)

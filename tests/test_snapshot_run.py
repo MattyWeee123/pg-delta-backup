@@ -273,6 +273,22 @@ class PageMasks(unittest.TestCase):
         self.assertEqual([lane['id'] for lane in plain.lanes()], ['pgdelta-inplace'])  # unchanged by default
         self.assertNotIn('restage', ' '.join(s['id'] for s in steps.plan(plain)))
 
+    def test_pg_basebackup_lane_restaged_on_local_ssds(self):
+        """pg_basebackup beside pgdelta on local SSDs (the same-session comparison, Dec 7): its lane starts from the
+        saved database staged afresh, as pgdelta's did; on the data disk the lanes share one staging."""
+        both = {**self.CFG, 'methods': ['pg_basebackup', 'pgdelta-inplace'],
+                'hammerdb': {**self.CFG['hammerdb'], 'page_masks': ['m1']}}
+        cfg = config.load(both)
+        self.assertEqual([lane['id'] for lane in cfg.lanes()], ['pg_basebackup', 'pgdelta-inplace-m1'])
+        ids = [s['id'] for s in steps.plan(cfg)]
+        self.assertLess(ids.index('lane:pgdelta-inplace-m1'), ids.index('restage:pg_basebackup'))
+        self.assertEqual(ids.index('restage:pg_basebackup') + 1, ids.index('lane:pg_basebackup'))
+        self.assertTrue(hammer.restages(cfg))
+        disk = config.load({**both, 'local_ssds': 0})
+        self.assertFalse(hammer.restages(disk))
+        self.assertNotIn('restage', ' '.join(s['id'] for s in steps.plan(disk)))
+        self.assertFalse(hammer.restages(config.load({**self.CFG, 'hammerdb': {**self.CFG['hammerdb'], 'page_masks': ['m1']}})))
+
     def test_bad_masks(self):
         h = self.CFG['hammerdb']
         for bad in ({'hammerdb': {**h, 'page_masks': ['m2']}},  # refused until its history check exists
