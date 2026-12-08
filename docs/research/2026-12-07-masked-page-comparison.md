@@ -274,7 +274,7 @@ Rough effort: steps 1-5 one to two days; the VM session about $3-5.
 - The copy's time falls by less, since both sides still read and hash every page.
 
 ## 9. Open decisions for the owner
-- M1 by default with M2 only when provable, or M1 only.
+- ~~M1 by default with M2 only when provable, or M1 only.~~ Settled December 7: M1 only (owner: "M1 only, stop"). M2 and its history check (step 3) aren't built; `--page-mask m2` stays refused.
 - ~~Off by default until a held-out session.~~ Settled December 7: the held-out session passed, and m1 is the default for live sources.
 - Omni: checked locally on 17.10.0 instead of asking Google (owner, Dec 7: "Let's just check it ourselves"); it passed. Before an Omni claim covers other versions, repeat the check on them.
 
