@@ -31,7 +31,7 @@ from pgdelta.errors import TransferError
 
 FSYNC_MODES = ('main', 'writeback', 'worker', 'worker-writeback')  # where files are fsynced
 FSYNC_CHOICES = ('auto', *FSYNC_MODES)
-# auto: main. (It chose worker for the archived WAL-summary fast path's sessions, EXP-68; branch archive/fast-path.)
+# auto: main. (It chose worker for the archived WAL-summary fast path's sessions, EXP-68; tag fast-path-archived.)
 DEFAULT_FSYNC = 'auto'
 WRITEBACK_BYTES = 8 << 20  # writeback: start write-back of the current file every this many bytes written
 FSYNC_QUEUE_FILES = 32  # worker: finished files waiting for their fsync before the main loop has to wait

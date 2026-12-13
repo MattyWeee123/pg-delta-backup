@@ -126,7 +126,7 @@ No new implementation or database validation is claimed by that documentation up
 - Eleven unittest cases passed, including 100 seeded randomized edit trials and multiple edit-shape/chunk-size combinations.
 - Exact reconstruction checked for all nine reported demo scenarios.
 - Corrupt literal data, changed reused basis bytes, truncated transfer, invalid ranges, output overrun and wrong target digest are rejected by the educational reconstruction function.
-- Raw demo output is saved in [example-results.json](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/example-results.json).
+- Raw demo output is saved in [example-results.json](https://github.com/MattyWeee123/pg-delta-backup/blob/v1-research-final/experiments/example-results.json).
 
 ## What the example shows
 

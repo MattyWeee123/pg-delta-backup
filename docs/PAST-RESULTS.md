@@ -1,6 +1,6 @@
 # What the first phase found (October 22 – November 13, 2026)
 
-The first phase built a full tool and ran 93 pre-registered experiments. All of it is on branch `archive/v1-research` (tag `v1-research-final`). Each experiment's write-up, with its predictions, data and figures, is in that branch's `docs/experiments/`. This page is the short version, to start the new phase from what is already known.
+The first phase built a full tool and ran 93 pre-registered experiments. All of it is under tag `v1-research-final`. Each experiment's write-up, with its predictions, data and figures, is in that tag's `docs/experiments/`. This page is the short version, to start the new phase from what is already known.
 
 ## The problem and the niche
 
@@ -22,7 +22,7 @@ A destination already holds an old copy of a database. `pg_basebackup` ignores i
 
 ## Archived as well: the WAL-summary fast path
 
-When the old copy's history *can* be proven, PostgreSQL's WAL summaries say which blocks changed, so nothing needs hashing. That path was much faster where it applies: 1.98 s against a full copy's 90.7 s for clustered changes at 18 GB (EXP-64), and 6.9 s against `pg_rewind`'s 35.1 s after a failover (EXP-71). It was archived on November 9 to focus on copies with no usable history. It is on branch `archive/fast-path` and in the main archive.
+When the old copy's history *can* be proven, PostgreSQL's WAL summaries say which blocks changed, so nothing needs hashing. That path was much faster where it applies: 1.98 s against a full copy's 90.7 s for clustered changes at 18 GB (EXP-64), and 6.9 s against `pg_rewind`'s 35.1 s after a failover (EXP-71). It was archived on November 9 to focus on copies with no usable history. It is under tag `fast-path-archived` and in the main archive.
 
 ## What the new phase should keep in mind
 
@@ -32,7 +32,7 @@ When the old copy's history *can* be proven, PostgreSQL's WAL summaries say whic
 ## Finding things in the archive
 
 ```bash
-git fetch origin archive/v1-research
+git fetch origin tag v1-research-final
 git show v1-research-final:docs/experiments/README.md     # the index of all 93 experiments
 git checkout v1-research-final -- docs/experiments/EXP-92-confirm-syncs-on-worker.md   # one write-up
 ```

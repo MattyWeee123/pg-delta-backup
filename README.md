@@ -154,7 +154,7 @@ runs/                 benchmark runs recorded on this machine (not in git; bench
 
 ## History
 
-- **Phase 1 (to November 13):** 591 commits and 93 experiments. Everything from it is on branch [`archive/v1-research`](https://github.com/MattyWeee123/pg-delta-backup/tree/archive/v1-research). [docs/PAST-RESULTS.md](docs/PAST-RESULTS.md) summarizes it.
+- **Phase 1 (to November 13):** 591 commits and 93 experiments. Everything from it is under tag [`v1-research-final`](https://github.com/MattyWeee123/pg-delta-backup/tree/v1-research-final). [docs/PAST-RESULTS.md](docs/PAST-RESULTS.md) summarizes it.
 - **November 20:** the phase-1 engine was restored on `main`.
 - **December 1:** WAL streaming through `pg_receivewal`, the C core, and `pg_basebackup`'s checks were merged (PR #51). pgdelta's own transfer check was removed, so the correctness bar is now `pg_basebackup`'s.
 - **December 7:** page mask m1 became the default for live sources.

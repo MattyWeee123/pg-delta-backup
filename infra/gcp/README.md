@@ -1,6 +1,6 @@
 # GCP benchmark machines (EXP-04 and later)
 
-These scripts served the first phase's experiments (branch `archive/v1-research`). Today's benchmarks create their own VMs with `python -m bench run --where gcp` (bench/gcp.py, bench/hammer.py) and use only `throttle.sh` from here.
+These scripts served the first phase's experiments (tag `v1-research-final`). Today's benchmarks create their own VMs with `python -m bench run --where gcp` (bench/gcp.py, bench/hammer.py) and use only `throttle.sh` from here.
 
 The experiments run on **sets** of VMs. A set has a source and a dest, and may have more roles, such as a client for the load. Several sets can exist at once, each with its own names, zones, machine types, data disks and SSH host keys. The default set is the original pair, in one zone:
 - `pgd-source` holds the live database and the fresh backup.
@@ -126,7 +126,7 @@ It doesn't touch the set's `known_hosts`; `create.sh` removes it when it next ma
 
 ## remote.py
 
-`remote.py --pair NAME COMMAND`, or `PAIR=NAME` in the environment, acts on a set; without either, on the default set as before ([experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/network/README.md#running)). `--pair` goes before the command.
+`remote.py --pair NAME COMMAND`, or `PAIR=NAME` in the environment, acts on a set; without either, on the default set as before ([experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/v1-research-final/experiments/network/README.md#running)). `--pair` goes before the command.
 - `wait-ready`, `provision`, `deploy` and `ips` cover every VM of the set, each described in its own zone.
 - `setup-ssh` authorizes dest's key on every other role (the source, and a client) and checks dest reaches each.
 - `ssh ROLE` takes any of the set's roles.
@@ -164,15 +164,15 @@ python3 ../../experiments/network/remote.py --pair a ssh dest sudo PAIR=a ~/pgd/
 
 Measured on these VMs with a single TCP stream, from 0.1 to 10 Gbit/s, the achieved payload rate was 94 to 96% of the target in both directions. Unthrottled (`off`, the default `mq` qdisc), the link ran at 12 to 15 Gbit/s.
 
-`wan.sh RATE DELAY_ONE_WAY_MS PEER_IP CONTROL_PORT [DEV]|off|show [--json]` is EXP-13's emulated WAN (`throttle.sh` is unchanged): a `prio` root whose delayed band, for traffic to the other VM only, is `netem` with the one-way delay and `limit 1000000`, then a `tbf` at the rate with `throttle.sh`'s burst and a queue of max(50 ms, the round trip). TCP to or from `CONTROL_PORT` stays in the plain band, neither delayed nor shaped: `startup.sh` has sshd listen on 2222 as well as 22, for the harness's control path. Only traffic to `PEER_IP` is shaped, so a client VM in the set talks to the source on an unshaped link. `DRY_RUN=1` prints the `tc` commands. See [experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/network/README.md#methods-for-t12).
+`wan.sh RATE DELAY_ONE_WAY_MS PEER_IP CONTROL_PORT [DEV]|off|show [--json]` is EXP-13's emulated WAN (`throttle.sh` is unchanged): a `prio` root whose delayed band, for traffic to the other VM only, is `netem` with the one-way delay and `limit 1000000`, then a `tbf` at the rate with `throttle.sh`'s burst and a queue of max(50 ms, the round trip). TCP to or from `CONTROL_PORT` stays in the plain band, neither delayed nor shaped: `startup.sh` has sshd listen on 2222 as well as 22, for the harness's control path. Only traffic to `PEER_IP` is shaped, so a client VM in the set talks to the source on an unshaped link. `DRY_RUN=1` prints the `tc` commands. See [experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/v1-research-final/experiments/network/README.md#methods-for-t12).
 
-`install_incumbents.sh` installs the incumbent refresh tools that T11 runs ([experiments/incumbents/](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/incumbents/README.md)). Run it as root on a VM after `startup.sh`: `sudo ./install_incumbents.sh`. It is idempotent and prints both versions.
+`install_incumbents.sh` installs the incumbent refresh tools that T11 runs ([experiments/incumbents/](https://github.com/MattyWeee123/pg-delta-backup/blob/v1-research-final/experiments/incumbents/README.md)). Run it as root on a VM after `startup.sh`: `sudo ./install_incumbents.sh`. It is idempotent and prints both versions.
 - **pg_probackup for PostgreSQL 17:** the `pg-probackup-17` package from Postgres Pro's repository (`repo.postgrespro.ru`, with its signing key in `/etc/apt/keyrings`). On October 23, 2026 the repository had version 2.5.16 for bookworm. Without such a package, the script builds the official source at tag 2.5.16. The build uses PGDG's `postgresql-server-dev-17` and the PostgreSQL source of the installed version, checked against its published SHA-256. That fallback hasn't been run. Either way, `/usr/local/bin/pg_probackup-17` runs it afterwards: the build installs there, and the package's `/usr/bin/pg_probackup-17` is linked there. EXP-11's harness runs that path on both VMs (`--pg-probackup`'s default, and catchup's `--remote-path`).
 - **WAL-G v3.0.9:** the PostgreSQL release binary `wal-g-pg-22.04-amd64.tar.gz` from github.com/wal-g/wal-g. Its SHA-256 must match the release's published `.sha256` file and the value pinned in the script. The Ubuntu 22.04 build needs glibc 2.35, and Debian 12 has 2.36. It is installed as `/usr/local/bin/wal-g`.
 
 `/usr/local/share/pgd-incumbents.txt` records which way each tool was installed.
 
-Costs accrue only while the VMs and their disks exist: about 1 USD/hour for a pair of n2-standard-8 with local NVMe. Every EXP-04 run records the machine types, kernel, versions and timestamps in its `run.json`. See [experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/network/README.md).
+Costs accrue only while the VMs and their disks exist: about 1 USD/hour for a pair of n2-standard-8 with local NVMe. Every EXP-04 run records the machine types, kernel, versions and timestamps in its `run.json`. See [experiments/network/](https://github.com/MattyWeee123/pg-delta-backup/blob/v1-research-final/experiments/network/README.md).
 
 ## Tests
 

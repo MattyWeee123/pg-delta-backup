@@ -34,7 +34,7 @@ PAGE_DATA_ZSTD = 11
 BLOCK_DIGESTS = 12
 PAGE_DELTA = 13
 PAGE_DELTA_ZSTD = 14
-# 15-18: the archived WAL-summary fast path's messages (branch archive/fast-path); do not reuse.
+# 15-18: the archived WAL-summary fast path's messages (tag fast-path-archived); do not reuse.
 MESSAGES = {
     HELLO: ('HELLO', 'control'),
     ACCEPT: ('ACCEPT', 'control'),
