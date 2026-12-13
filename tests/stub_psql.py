@@ -11,9 +11,12 @@ Run as `stub_psql.py [psql options] -d CONNINFO`; its configuration is the JSON 
   test can tell what was read before it from what was read after;
 - start_delay: seconds pg_backup_start takes (as its checkpoint would) before those bytes are written and it
   answers;
-- refuse_connect: exit at once with a connection error.
+- refuse_connect: exit at once with a connection error;
+- databases: [[oid, name], ...] the catalog lists for --page-mask (pgdelta.relkinds; default one database,
+  [[5, "postgres"]]), each with no heap or btree relation, so every file is compared byte for byte.
 
-Statements end with ';' at the end of a line; `\\echo X` prints X; `\\q` or the end of input ends it.
+Statements end with ';' at the end of a line; `\\echo X` prints X; `\\connect 'name'` switches database; `\\q` or the
+end of input ends it.
 """
 import json
 import os
@@ -22,6 +25,8 @@ import sys
 import time
 
 CONFIG = json.loads(Path(os.environ['STUB_PSQL_CONFIG']).read_text())
+DATABASES = CONFIG.get('databases', [[5, 'postgres']])
+connected = {'name': None}
 
 
 def log(sql):
@@ -53,7 +58,12 @@ def answer(sql):
         sys.exit(3)
     if sql.startswith('SET '):
         return
-    if 'pg_is_in_recovery' in sql:
+    if 'pg_relation_filenode' in sql:  # pgdelta.relkinds.RELATIONS_SQL, in the database \\connect named
+        oid = next(oid for oid, name in DATABASES if name == connected['name'])
+        out({'database': oid, 'relations': []})
+    elif 'FROM pg_database' in sql:  # pgdelta.relkinds.DATABASES_SQL
+        out(DATABASES)
+    elif 'pg_is_in_recovery' in sql:
         out({'version': CONFIG.get('version', 170011), 'in_recovery': CONFIG.get('in_recovery', False),
              'data_directory': CONFIG['data_directory'], 'system_identifier': CONFIG['system_identifier'],
              'wal_segment_size': CONFIG['wal_segment_size']})
@@ -84,6 +94,9 @@ def main():
         line = line.rstrip('\n')
         if line == '\\q':
             return 0
+        if line.startswith('\\connect '):
+            connected['name'] = line[len('\\connect '):].strip()[1:-1].replace("''", "'").replace('\\\\', '\\')
+            continue
         if line.startswith('\\echo '):
             sys.stdout.write(line[len('\\echo '):] + '\n')
             sys.stdout.flush()

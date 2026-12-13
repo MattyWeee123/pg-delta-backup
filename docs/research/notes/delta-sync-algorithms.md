@@ -1,5 +1,7 @@
 # Delta Synchronization, Remote Differential Transfer, and Content-Defined Deduplication: Algorithms and State of the Art (for page-aligned DB files)
 
+Dated record (2026-10-22): research notes of that time; pgdelta's current design is in [pgdelta/README.md](../../../pgdelta/README.md).
+
 Scope note: this file covers generic algorithms (rsync family, CDC/dedup, delta-sync research, set reconciliation, hash functions, database-aware dedup, fixed-size vs CDC). PostgreSQL-internal mechanisms (WAL summaries, page header fields, hint bits, `pg_basebackup --incremental`) are covered by the sibling notes `postgres_core_mechanisms.md` and were not re-verified here. Numbers marked "(inference)" are my own calculations from cited parameters, not measured results.
 
 ## 1. The rsync family: algorithm, block-size rule, signature cost, modes, large-file behaviour, librsync/rdiff, parallel variants

@@ -101,6 +101,9 @@ def main(argv=None):
     ap.add_argument('--local-ssd', action='store_true',
                     help="the snapshot run's local SSD setup: the saved database starts in /snap and is copied "
                          "onto /data (standing in for the striped local SSDs) before the run")
+    ap.add_argument('--pageclass', action='store_true',
+                    help="with --snapshot: pgdelta in place only, and hammerdb.pageclass: when the meter fires the "
+                         "pages are classified against the old copy instead of copied (bench/monitor/pageclass.py)")
     a = ap.parse_args(argv)
     log = lambda m: print(time.strftime('%H:%M:%S'), m, flush=True)
     run_dir = a.out or Path(tempfile.mkdtemp(prefix='pgdmon-'))
@@ -251,14 +254,14 @@ def hammer_snapshot(a, src, dst, driver, run_dir, log):
     pg = {'shared_buffers': '256MB', 'effective_cache_size': '1GB', 'max_wal_size': '1GB', 'max_connections': 100}
     cfg = config.load({'where': 'gcp', 'workload': 'hammerdb', 'machine': 'n2-standard-4', 'disk_gb': 10,
                        'local_ssds': 2 if a.local_ssd else 0,
-                       'link': a.link, 'methods': ['pg_basebackup', 'pgdelta-inplace'],
-                       'monitor': {'cloud_metrics': False},
+                       'link': a.link, 'methods': ['pgdelta-inplace'] if a.pageclass else ['pg_basebackup', 'pgdelta-inplace'],
+                       'monitor': {'cloud_metrics': False, **({'enabled': False} if a.pageclass else {})},
                        'hammerdb': {'snapshot': 'pgd-selftest', 'warehouses': a.warehouses, 'build_vus': 4, 'vus': a.vus,
                                     'rampup_minutes': 1, 'baseline_minutes': 0.5, 'after_minutes': 0.5,
                                     'change_target': a.change, 'first_reading_s': 3.0, 'meter_minutes': 0.25,
                                     'warmup_max_minutes': 10.0,
                                     'wal_link_max': 0.9, 'checks': ['consistency', 'amcheck'], 'pgdelta_jobs': 2,
-                                    'pg': pg}})
+                                    'pageclass': a.pageclass, 'pg': pg}})
     h, PG = cfg.hammerdb, hammer.PG17
     cap = cost.link_mbps(a.link) * 8  # Mbit/s
     settings = '\\n'.join(f'{k} = {v}' for k, v in h['pg'].items())
@@ -286,6 +289,8 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
     started = time.time()
     facts = hammer.snap_session(cfg, src, dst, driver, run_dir, log, None, mon, gcp, trusted=['172.16.0.0/12'])
     log(f'snapshot session took {time.time() - started:.0f} s; analysis …')
+    if a.pageclass:
+        return pageclass_checks(facts, run_dir, log)
     gcp._monitor_finish(mon, cfg, [], facts['lane_ends'], run_dir, log)
     behind = {k: lane['timing']['behind'] for k, lane in facts['lanes'].items()}
     warm = behind['pgdelta-inplace']['meter']
@@ -322,6 +327,26 @@ printf 'host all all 172.16.0.0/12 trust\\n' >> /data/S/pg_hba.conf""")
         checks['both VMs copied the whole saved database onto /data'] = (
             len(stage) == 2 and stage['source']['bytes'] == stage['dest']['bytes'] > 0)
         print(json.dumps({'stage': stage}))
+    for name, ok in checks.items():
+        log(f"  {'ok  ' if ok else 'FAIL'} {name}")
+    return 0 if all(checks.values()) else 1
+
+
+def pageclass_checks(facts, run_dir, log):
+    """hammerdb.pageclass at a laptop size: the lane classified the pages instead of copying them."""
+    lane = facts['lanes']['pgdelta-inplace']
+    pc, behind = lane['pageclass'], lane['timing']['behind']
+    print(json.dumps({k: pc[k] for k in ('pages', 'identical', 'changed', 'excess', 'new', 'changed_but_identical',
+                                         'summary_lsn_disagreements', 'levels_cumulative', 'cut_with_level4_mask')}))
+    print(json.dumps({'at_stop': behind.get('at_copy'), 'moved_s': lane['timing']['pageclass']['moved_s']}))
+    checks = {
+        'the negative control passed on the source\'s own pages': pc['selftest_cases'] == 9,
+        'the report was fetched into the lane': (run_dir / 'lanes' / 'pgdelta-inplace' / 'pageclass.json').exists(),
+        'every page is counted once': pc['pages'] == pc['identical'] + pc['changed'] + pc['excess'] + pc['new'],
+        'some pages changed since the cut': pc['changed'] > 0,
+        'the share at the stop was counted from the cut': (behind.get('at_copy') or {}).get('from') == behind['cut']['redo'],
+        'relation names were joined': any(r.get('name') for r in pc['by_relation']) if pc['by_relation'] else True,
+    }
     for name, ok in checks.items():
         log(f"  {'ok  ' if ok else 'FAIL'} {name}")
     return 0 if all(checks.values()) else 1

@@ -430,6 +430,28 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class PageMaskDefaultTests(unittest.TestCase):
+    """--page-mask's default (docs/research/2026-12-07-masked-page-comparison.md, the held-out sessions): m1 for a
+    live source, off for the others; given, it is used as given, and a mask for another kind is refused."""
+
+    def test_the_default_follows_the_source_kind(self):
+        from pgdelta import pagemask
+        from pgdelta.errors import InvalidInput
+        parser = cli.build_parser()
+        base = ['send', '--source', 'S', '--connect', 'h:1']
+        for kind, given, mask in (('live', (), 'm1'), ('live', ('--page-mask', 'off'), 'off'),
+                                  ('live', ('--page-mask', 'm1'), 'm1'), ('datadir', (), 'off'),
+                                  ('datadir', ('--page-mask', 'off'), 'off'), ('backup', (), 'off')):
+            with self.subTest(kind=kind, given=given):
+                args = parser.parse_args([*base, '--source-kind', kind, *given])
+                self.assertEqual(cli._page_mask(args), mask)
+                self.assertIs(cli._sender_kwargs(args, None)['page_mask'], cli.PAGE_MASKS[mask])
+        self.assertIs(cli.PAGE_MASKS['m1'], pagemask.M1)
+        args = parser.parse_args([*base, '--source-kind', 'datadir', '--page-mask', 'm1'])
+        with self.assertRaisesRegex(InvalidInput, '--page-mask is for --source-kind live'):
+            cli._source_identity(args)
+
+
 class CongestionControlTests(unittest.TestCase):
     """EXP-23's follow-up: --congestion-control asks for a congestion control on the sender's socket."""
 

@@ -1,5 +1,7 @@
 # Run cloud-resources-hot-20261120
 
+Dated record (2026-11-20): describes the design and results of that time; the current state is in the [README](../../../README.md).
+
 
 **Where:** gcp. **Database:** pgbench scale 50 (1.5 GB on disk). **Change:** 1% of rows, hot. **Repeats:** 3.
 

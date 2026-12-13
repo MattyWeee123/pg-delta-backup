@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" width="960" height="490" role="img" aria-label="63% (40.9 GB); 28% (144.3 GB)" font-family="Arial, Helvetica, sans-serif">
+<rect width="960" height="490" fill="#0d1117"/>
+<text transform="translate(22,232.0) rotate(-90)" text-anchor="middle" font-size="14" fill="#c3c2b7">Data files sent, WAL excluded (%)</text>
+<text x="78" y="40" font-size="21" font-weight="700" fill="#f0efec">50 GB: pgdelta sent 37% less</text>
+<text x="68" y="377.0" text-anchor="end" font-size="13" fill="#c3c2b7">0%</text>
+<line x1="78" x2="458" y1="311.1" y2="311.1" stroke="#3a3a38" stroke-width="1"/>
+<text x="68" y="316.1" text-anchor="end" font-size="13" fill="#c3c2b7">25%</text>
+<line x1="78" x2="458" y1="250.3" y2="250.3" stroke="#3a3a38" stroke-width="1"/>
+<text x="68" y="255.3" text-anchor="end" font-size="13" fill="#c3c2b7">50%</text>
+<line x1="78" x2="458" y1="189.4" y2="189.4" stroke="#3a3a38" stroke-width="1"/>
+<text x="68" y="194.4" text-anchor="end" font-size="13" fill="#c3c2b7">75%</text>
+<line x1="78" x2="458" y1="128.5" y2="128.5" stroke="#3a3a38" stroke-width="1"/>
+<text x="68" y="133.5" text-anchor="end" font-size="13" fill="#c3c2b7">100%</text>
+<path d="M114.1,372.0 V223.3 Q114.1,219.3 118.1,219.3 H227.9 Q231.9,219.3 231.9,223.3 V372.0 Z" fill="#3987e5"/>
+<text x="173.0" y="210.3" text-anchor="middle" font-size="17" fill="#f0efec">63% (40.9 GB)</text>
+<text x="173.0" y="398" text-anchor="middle" font-size="17" fill="#f0efec">pgdelta</text>
+<path d="M304.1,372.0 V132.5 Q304.1,128.5 308.1,128.5 H417.9 Q421.9,128.5 421.9,132.5 V372.0 Z" fill="#d95926"/>
+<text x="363.0" y="119.5" text-anchor="middle" font-size="17" fill="#f0efec">100%</text>
+<text x="363.0" y="398" text-anchor="middle" font-size="17" fill="#f0efec">pg_basebackup</text>
+<line x1="78" x2="458" y1="372" y2="372" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="558" y="40" font-size="21" font-weight="700" fill="#f0efec">500 GB: pgdelta sent 72% less</text>
+<text x="548" y="377.0" text-anchor="end" font-size="13" fill="#c3c2b7">0%</text>
+<line x1="558" x2="938" y1="311.1" y2="311.1" stroke="#3a3a38" stroke-width="1"/>
+<text x="548" y="316.1" text-anchor="end" font-size="13" fill="#c3c2b7">25%</text>
+<line x1="558" x2="938" y1="250.3" y2="250.3" stroke="#3a3a38" stroke-width="1"/>
+<text x="548" y="255.3" text-anchor="end" font-size="13" fill="#c3c2b7">50%</text>
+<line x1="558" x2="938" y1="189.4" y2="189.4" stroke="#3a3a38" stroke-width="1"/>
+<text x="548" y="194.4" text-anchor="end" font-size="13" fill="#c3c2b7">75%</text>
+<line x1="558" x2="938" y1="128.5" y2="128.5" stroke="#3a3a38" stroke-width="1"/>
+<text x="548" y="133.5" text-anchor="end" font-size="13" fill="#c3c2b7">100%</text>
+<path d="M594.1,372.0 V307.1 Q594.1,303.1 598.1,303.1 H707.9 Q711.9,303.1 711.9,307.1 V372.0 Z" fill="#3987e5"/>
+<text x="653.0" y="294.1" text-anchor="middle" font-size="17" fill="#f0efec">28% (144.3 GB)</text>
+<text x="653.0" y="398" text-anchor="middle" font-size="17" fill="#f0efec">pgdelta</text>
+<path d="M784.1,372.0 V132.5 Q784.1,128.5 788.1,128.5 H897.9 Q901.9,128.5 901.9,132.5 V372.0 Z" fill="#d95926"/>
+<text x="843.0" y="119.5" text-anchor="middle" font-size="17" fill="#f0efec">100%</text>
+<text x="843.0" y="398" text-anchor="middle" font-size="17" fill="#f0efec">pg_basebackup</text>
+<line x1="558" x2="938" y1="372" y2="372" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="22" y="428" font-size="12.5" fill="#c3c2b7">HammerDB TPROC-C, 256 users; two n2-highmem-16 VMs, 16 local SSDs each; PostgreSQL 17; one session per size, Dec 7-8, 2026.</text>
+<text x="22" y="447" font-size="12.5" fill="#c3c2b7">pgdelta: bytes sent over the bytes of data files it read (40.9 of 65.1 GB; 144.3 of 509.1 GB). pg_basebackup sends every data file.</text>
+<text x="22" y="466" font-size="12.5" fill="#c3c2b7">WAL is left out of both; each streams it separately. 50% and 23.5% of pages had changed when pgdelta's copy started.</text>
+</svg>

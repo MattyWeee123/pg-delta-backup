@@ -1,101 +1,165 @@
 # pg-delta-backup
 
-A CMU student project with Google's AlloyDB team: a tool that brings an old copy of a PostgreSQL database up to date by sending only the parts that changed, instead of copying everything again the way `pg_basebackup` does.
+A CMU student project with Google's AlloyDB team. **pgdelta** brings an old physical copy of a PostgreSQL database up to date by sending only the 8 KiB pages that changed, instead of copying everything again the way `pg_basebackup` does. It needs no history: no WAL archive, no manifest or WAL summaries from an earlier backup, no shared snapshot. It works with any older copy of the same cluster, for example a standby that fell too far behind to catch up.
 
-**The engine on `main` (November 20, 2026)** is the first phase's, restored from tag `v1-research-final`. On November 13 `main` restarted from a naive version so the team could rebuild each improvement step by step; a teammate rebuilt the pipelined exchange (PRs #43 and #44). A same-session race on two cloud VMs then measured the first phase's engine ahead on every arm (below), so it is back on `main`, with live progress added for the viewer. Everything from the first phase (591 commits, 93 experiments, the research) is on branch [`archive/v1-research`](https://github.com/MattyWeee123/pg-delta-backup/tree/archive/v1-research); [docs/PAST-RESULTS.md](docs/PAST-RESULTS.md) summarizes it.
+## Results
 
-## Try it in two minutes
+pgdelta against `pg_basebackup`, refreshing a stale standby of a primary under a heavy HammerDB TPROC-C load (256 users), on two n2-highmem-16 VMs with 16 local SSDs each, PostgreSQL 17, one session per size (December 7–8, 2026):
 
-You need Python 3.11 or later and PostgreSQL 17 or 18 (on a Mac: `brew install postgresql@17`).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/copy-time-dark.svg">
+  <img alt="Copy time: at 50 GB pgdelta took 108.8 s and pg_basebackup 174.4 s (1.60 times faster); at 500 GB 478.7 s and 942.4 s (1.97 times faster)" src="docs/charts/copy-time.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/data-sent-dark.svg">
+  <img alt="Data files sent, WAL excluded: at 50 GB pgdelta sent 63% (40.9 GB), at 500 GB 28% (144.3 GB); pg_basebackup sends every data file" src="docs/charts/data-sent.svg">
+</picture>
+
+| | 50 GB | 500 GB |
+|---|---|---|
+| Copy time, pg_basebackup | 174.4 s | 942.4 s |
+| Copy time, pgdelta | **108.8 s (1.60× faster)** | **478.7 s (1.97× faster)** |
+| Data files pgdelta sent (WAL excluded) | 40.9 of 65.1 GB (63%) | 144.3 of 509.1 GB (28%) |
+| Pages changed when pgdelta's copy started | 50% | 23.5% |
+| Copy, then recovery until the copy starts: pg_basebackup / pgdelta | 237 s / 131 s | 1,481 s / 527 s |
+
+- **Both predictions held.** They were written down before the runs (1.35–2.0× at 50 GB, 1.55–2.3× at 500 GB).
+- **Every copy passed the copy check.** It recovered and started, met TPC-C's consistency conditions, and passed `pg_amcheck`. Every page pgdelta kept under the page mask also passed its checksum.
+- **pgdelta's lead grew with size.** At 500 GB a smaller share of pages had changed, so pgdelta sent a smaller share, while `pg_basebackup` copies everything either way.
+- **The 500 GB comparison worked against pgdelta.** Its copy started later after the cut, so it faced 23.5% changed pages where `pg_basebackup`'s run faced 10.2%.
+
+What these numbers do not cover:
+- There was one session per size. Within a session, two runs of the same lane differ by about 2%.
+- Only local SSDs were measured; the pd-ssd cases were not run on this code.
+- These cases were also used to tune pgdelta, so the claim covers this setup, not held-out ones.
+- The load changed pages faster than planned, so the copies started at 50% and 23.5% changed rather than the 10% target.
+
+Full write-up: [docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md). The page mask: [docs/research/2026-12-07-masked-page-comparison.md](docs/research/2026-12-07-masked-page-comparison.md). Charts: `python3 docs/charts/make_charts.py`.
+
+## How it works
+
+![pgdelta's architecture](docs/slides/architecture.png)
+
+1. **Compare pages by position.** Both sides split each file into 8 KiB pages, grouped 128 to a 1 MiB node, and hash them with a keyed hash and a fresh key per session. The receiver sends its node digests. The sender asks for page digests only where a node differs, then sends only the pages that differ. Page *i* is compared only with page *i*, so no rolling hash is needed.
+2. **Hash both copies at once.** The source and the old copy are hashed at the same time, each on N worker processes, with files hashed ahead of the one being sent. A small C core hashes a whole run of pages per call and releases Python's lock while it does. A native send loop reads, checks page checksums, and sends.
+3. **Read a running primary the way pg_basebackup does.** The sender uses `pg_backup_start` with a temporary replication slot. During the copy, `pg_receivewal` streams the WAL to the destination. At the end the copy gets a `backup_label` and a `backup_manifest` that `pg_verifybackup` can check. The copy replays WAL from the backup's start checkpoint, so pages that changed during the copy come out right. This is the same correctness bar as `pg_basebackup`.
+4. **Ignore hint-bit noise (page mask m1).** PostgreSQL changes some page fields without logging them, such as hint flags and the prune xid. A page of the old copy that differs from the source only in those fields is kept rather than sent. The page LSN, PD_ALL_VISIBLE, xmin/xmax, commit hints and row data are never masked, and each kept page must pass its checksum. m1 is the default for a live source.
+5. **Build the copy safely.** pgdelta either builds a new copy beside the old one and publishes it with one rename, or patches the old copy in place (`--in-place`), writing only the changed pages. The in-place copy cannot start until every file is written.
+
+The trade-off: pgdelta reads and hashes both full copies, so it gains most when few pages changed. Even with half the pages changed, it was 1.60× faster in the 50 GB case.
+
+## How to use it
+
+**You need** Python 3.11 or later and PostgreSQL 17 or 18 binaries (on a Mac: `brew install postgresql@17`). pgdelta uses only the standard library. To build the optional C core, which needs a C compiler and OpenSSL's libcrypto:
+
+```bash
+python -m pgdelta.native
+```
+
+Without the C core, pgdelta does the same work in Python, more slowly.
+
+### Try it on a laptop
 
 ```bash
 bash examples/local_demo.sh
 ```
 
-It builds a small database (S), copies it as the old copy (B), changes 1% of the rows on S, then:
-1. copies all of S with `pg_basebackup`, for comparison;
-2. refreshes B with pgdelta, sending only the chunks that differ;
-3. starts the refreshed copy and checks that its rows match S.
-
-On a laptop it prints something like:
+The demo builds a small database S, copies it as the old copy B, and changes 1% of S's rows. It then copies S with `pg_basebackup` for comparison and refreshes B with pgdelta. Finally it starts the refreshed copy and checks that its rows match S:
 
 ```
-S and its old copy B: 579M each
-changed 1% of 2000000 rows (hot)
-1. pg_basebackup copied all of S: 341M in 0.51 s
+1. pg_basebackup copied all of S: 341M in 0.58 s
 2. pgdelta refreshes B into O:
-pgdelta: published …/demo-work/O (reuse mode): 982 files written, 798 pages received, 42893 pages reused from the basis
-pgdelta: complete (reuse mode: source and basis identities match): 798 of 43691 pages sent; 6596008 bytes to the destination, 63107 bytes back; 0.414 s
+pgdelta: complete (reuse mode: source and basis identities match): 798 of 43691 pages sent; 6580296 bytes to the destination, 62968 bytes back; 0.541 s
 3. O started: rows and balance 2000000|140000, source 2000000|140000
    MATCH
 ```
 
-`CHANGE=uniform` updates every 100th row instead, which touches nearly every page. A laptop has no network, so judge pgdelta here by the bytes it sends and by the copy being right; time is what the cloud benchmarks measure.
+A laptop has no real network, so judge the demo by the bytes sent and the copy being right. Timing is what the cloud benchmarks measure.
 
-## How it works
+### Refresh a stale standby from a running primary
 
-1. **What to compare.** Both sides split their copy into 8 KiB pages and group the pages into nodes (a hash tree). The sender hashes S; the receiver hashes B. A node whose digest matches is skipped whole; only nodes that differ are compared page by page.
-2. **No waiting.** Several files are hashed ahead of the one being sent (`--hash-ahead`, `--window`), on 4 worker processes a side (`--jobs`), so the questions and answers overlap the hashing instead of waiting for it.
-3. **What to send.** Only pages that differ, plus whatever B lacks. A stopped source is read directly (`--source-kind datadir`) and, like `pg_basebackup`, old WAL is left out: the copy gets only the WAL it needs to start. A running source is read in backup mode (`--source-kind live`); with `receive --wal-conn`, its WAL is streamed during the copy by PostgreSQL's own `pg_receivewal`, as `pg_basebackup -X stream` does, and the copy gets a `backup_manifest` that `pg_verifybackup` can check.
-4. **How the copy is built.** Either a new copy O beside B, published by one rename, or B patched in place (`--in-place`): only the changed pages are written, with the files' syncs on a worker thread; B stays blocked from starting until every file is written. Like `pg_basebackup`, pgdelta leaves the bytes in transit to TCP and on disk to the disks, checks the pages it sends against PostgreSQL's page checksums when the cluster has them, and relies on WAL replay for pages that changed during the copy.
-5. **Native core.** `python -m pgdelta.native` builds a small C library (it needs a C compiler and OpenSSL's libcrypto) that hashes a whole run of pages, and checks their page checksums, in one call; without it pgdelta does the same in Python, more slowly.
+The old copy B is on the destination, with its server stopped; `$PGBIN` is PostgreSQL's bin directory. Start the receiver there first:
 
-See [pgdelta/README.md](pgdelta/README.md) for every option.
+```bash
+python -m pgdelta receive --basis /data/B --in-place --listen 0.0.0.0:7000 \
+    --basis-pg-controldata "$PGBIN/pg_controldata" \
+    --wal-conn 'host=PRIMARY user=postgres' --pg-receivewal "$PGBIN/pg_receivewal"
+```
 
-## Where it stands
+Then start the sender on the primary, beside its data directory:
 
-Two `n2-standard-4` VMs in two zones of us-central1 (50 GB pd-balanced disks), pgbench, every lane timed on the VM with the receiver started cold, two runs each, every pgdelta copy started and checked (runs of Nov 20; time, then MB sent):
+```bash
+python -m pgdelta send --source /data/S --source-kind live \
+    --pg-conn 'host=/tmp user=postgres dbname=postgres' --pg-controldata "$PGBIN/pg_controldata" \
+    --connect DESTINATION:7000 --checkpoint fast --stats-json send.json
+```
 
-| Time vs `pg_basebackup` | 1 Gbit/s, hot | 1 Gbit/s, uniform | 100 Mbit/s, hot | 100 Mbit/s, uniform | 1 Gbit/s, hot, scale 200 |
-|---|---|---|---|---|---|
-| pgdelta, in place | **0.55×** (2.87 s, 23 MB) | 1.12× (6.06 s, 229 MB) | **0.14×** (4.27 s, 24 MB) | 0.71× (21.5 s, 229 MB) | **0.55×** (19.95 s, 80 MB) |
-| pgdelta, new copy | 0.88× (4.59 s, 23 MB) | 1.11× (5.97 s, 229 MB) | 0.20× (5.93 s, 24 MB) | 0.72× (21.8 s, 229 MB) | 0.75× (27.2 s, 80 MB) |
-| `pg_basebackup` | 1.00× (5.22 s, 341 MB) | 1.00× (5.39 s, 340 MB) | 1.00× (30.3 s, 341 MB) | 1.00× (30.2 s, 340 MB) | 1.00× (36.5 s, 3,192 MB) |
+When it finishes, `pg_verifybackup /data/B` checks the copy against its manifest. Starting B with `pg_ctl` replays the WAL to a consistent state.
 
-Scale 20 unless noted. Hot changes 1% of rows in one range; uniform changes every 100th row. Earlier published figures are superseded: they let the receiver read the old copy before its clock started. The November rebuild (#44) measured 9.02 s (hot) and 9.08 s (uniform) at 1 Gbit/s in runs of Nov 19 on another VM pair.
+- **What the source needs:** the `--pg-conn` role must be allowed to run `pg_backup_start` and create a replication slot. The source must accept a replication connection from the destination, as it would for `pg_basebackup`.
+- **Use TLS off a trusted network:** add `--tls-cert`, `--tls-key` and `--tls-ca` on both ends for mutual TLS 1.3. Without them, the connection is neither encrypted nor authenticated.
+- **Other options:**
+  - `--output O` builds a new copy instead of `--in-place`.
+  - `--source-kind datadir` reads a cleanly stopped data directory.
+  - `--jobs N` sets the number of hashing processes.
+  - `--hash` picks the keyed hash: `blake2b`, `blake3` or `sha256` (HMAC-SHA256).
+  - `local` runs both ends on one host.
 
-What limits each tool, from 0.1 s samples on both VMs against the hardware's measured ceilings (disk 168 MB/s, capped link 119.5 MB/s): pgdelta in place is bound by reading both copies (at scale 200 both disks sat at their ceiling 93–94% of the run, and the run took 1.04× the read floor). `pg_basebackup` is bound by the link, then by flushing its copy to disk. Where pgdelta loses (uniform, 1 Gbit/s), reading, sending and writing run one after another, because pages are planned a whole file at a time.
+  Every option is described in [pgdelta/README.md](pgdelta/README.md).
+
+### Watch a run, or run a benchmark
+
+- `python -m viz serve` opens a browser viewer that replays or follows a run lane by lane, and launches new runs ([viz/README.md](viz/README.md)).
+- `python -m bench run` runs a benchmark on a laptop or on Google Cloud VMs, records it under `runs/` on your machine, and with `--publish` opens a pull request with its report ([bench/README.md](bench/README.md)).
+- The HammerDB TPROC-C case above lives in `bench/hammer.py`: saved database snapshots, a standby that follows the source until the cut, a WAL-summary meter that starts the copy, and the copy check.
+
+### Run the tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The cluster tests need PostgreSQL binaries and are skipped without them; set `PGDELTA_TEST_PG_BIN` to point at them. [docs/CORRECTNESS.md](docs/CORRECTNESS.md) describes what is tested, including randomized refreshes, power cuts during an in-place refresh, and negative controls that must fail.
+
+## Repository layout
+
+```text
+pgdelta/              the tool: protocol, sender, receiver, hash tree, live source, page mask, C core (native.c)
+tests/                unit and cluster tests: python -m unittest discover -s tests
+examples/             local_demo.sh, the laptop quick start
+bench/                benchmark runner (laptop or Google Cloud), the HammerDB case, reports: python -m bench run
+viz/                  watch a run live or replay one in a browser, and launch new runs: python -m viz serve
+benchmarks/           the team's earlier measurement harness (pg_basebackup, native incremental, rsync, pgdelta)
+infra/gcp/            create and delete benchmark VMs on Google Cloud
+experiments/          VM helpers, the 0.1 s sampler of link, disk and CPU, correctness campaigns
+docs/                 results, research, correctness notes, charts, the architecture diagram
+runs/                 benchmark runs recorded on this machine (not in git; bench --publish opens a PR with a run's report)
+```
 
 ## Who built what
 
 | Feature | Built by |
 |---|---|
-| Comparing S and B by keyed digests; the verified, atomically published copy | Matthew Wei |
+| Comparing S and B by keyed digests; the atomically published copy | Matthew Wei |
 | Pipelined digest exchange: many pages per question, both sides hashing at once, no per-page round trips | Matthew Wei (phase 1); rebuilt independently by Sam Ethan Mathew (PRs #43, #44) |
 | Hash tree (one digest per node of pages) | Matthew Wei |
-| Hashing on worker processes | Matthew Wei |
-| Leaving out old WAL; stopped and running sources | Matthew Wei |
-| In-place refresh, verify as written, syncs on a worker | Matthew Wei |
+| Hashing on worker processes; the C core and native send loop | Matthew Wei |
+| Stopped and running sources; WAL streamed by pg_receivewal; backup_manifest and pg_basebackup's checks | Matthew Wei |
+| In-place refresh, syncs on a worker | Matthew Wei |
+| Page mask m1 for hint-bit-only differences | Matthew Wei |
 | Finding that the destination's disk limits a pipelined refresh | Matthew Wei (phase 1, EXP-92); confirmed independently by Sam Ethan Mathew (#36) |
-| Live progress events, the viewer (`viz/`) and benchmark runner (`bench/`) | Matthew Wei |
+| Live progress events, the viewer (`viz/`), the benchmark runner (`bench/`) and its HammerDB case | Matthew Wei |
 | Benchmark harness (`benchmarks/`) | Sam Ethan Mathew, Matthew Wei, Etash Jhanji |
 
-To see it, run `python -m viz race`: a live laptop race against `pg_basebackup` in your browser (see [viz/README.md](viz/README.md)).
+## History
 
-## The roadmap
+- **Phase 1 (to November 13):** 591 commits and 93 experiments. Everything from it is on branch [`archive/v1-research`](https://github.com/MattyWeee123/pg-delta-backup/tree/archive/v1-research). [docs/PAST-RESULTS.md](docs/PAST-RESULTS.md) summarizes it.
+- **November 20:** the phase-1 engine was restored on `main`.
+- **December 1:** WAL streaming through `pg_receivewal`, the C core, and `pg_basebackup`'s checks were merged (PR #51). pgdelta's own transfer check was removed, so the correctness bar is now `pg_basebackup`'s.
+- **December 7:** page mask m1 became the default for live sources.
+- **December 8:** the results above.
 
-The [open issues](https://github.com/MattyWeee123/pg-delta-backup/issues) labelled `track` are the plan, one owner each. With the first phase's engine back on `main`, much of what they describe (pipelining, in-place refresh, leaving out old WAL) already exists; what is left is measuring it where it matters (a database bigger than memory, slow links), the correctness campaign on the restored engine, and the demo. Pick one, open a branch, and send a pull request.
+Older figures elsewhere in the repository (pgbench on n2-standard-4, phase-1 numbers, slides from before December 8) are superseded by these results. The project is finished; no further optimization is planned.
 
-## Repository layout
-
-```text
-pgdelta/              the tool: protocol, sender, receiver, hash tree, in-place refresh, command line
-tests/                unit tests: python -m unittest discover -s tests
-examples/             local_demo.sh, the two-minute quick start
-viz/                  watch a run live or replay one in a browser, and launch new runs: python -m viz serve
-bench/                run a benchmark (laptop or Google Cloud), record it, publish it as a PR: python -m bench run
-benchmarks/           the team's measurement harness: pg_basebackup, native incremental, rsync and pgdelta,
-                      a Docker fixture, HammerDB load, and backup verification
-infra/gcp/            create, throttle and delete benchmark VMs on Google Cloud
-experiments/network/  VM helpers: remote control (remote.py, agent.py), the 0.1-second sampler of link,
-                      disk and CPU (util_series.py), the hash benchmark (hashbench.py)
-docs/                 research summary, past results, correctness notes
-```
-
-## Working on it
-
-- **One branch per issue,** and a pull request with the tests passing. The pull request template asks for the evidence.
-- **Measure before and after.** An improvement counts when a benchmark shows it, on the same setup as the run it improves on. `python -m bench run --publish` (or the launcher at `python -m viz serve` → **New run**) records a run and opens a pull request with its report; see [bench/README.md](bench/README.md).
-- **This repository is public.** Never commit IP addresses, email addresses, billing IDs, keys or tokens.
-
-Some older documents (in `benchmarks/`, `infra/` and `docs/`) link to files that now live only in the archive.
+**This repository is public.** Never commit IP addresses, email addresses, billing IDs, keys or tokens.

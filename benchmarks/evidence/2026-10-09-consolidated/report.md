@@ -1,5 +1,7 @@
 # Native PostgreSQL backup smoke measurements
 
+Dated record (2026-10-09): describes the design and results of that time; the current state is in the [README](../../../README.md).
+
 **Scope: real local backups and restores; not a controlled network performance baseline.**
 
 Run status: **pass**. PostgreSQL: postgres (PostgreSQL) 17.11 (Debian 17.11-1.pgdg13+2).

@@ -1,5 +1,7 @@
 # Batched chunk digests (track #36, step 1) Implementation Plan
 
+Dated record (2026-11-18): describes the design of that time; the current state is in [pgdelta/README.md](../../../pgdelta/README.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the one-round-trip-per-8-KiB-chunk exchange with a batched one — N digests per question, answered by a bitmap — so round trips fall from one per chunk to `ceil(chunks/N)`.

@@ -38,7 +38,7 @@ Timings include command launch and waiting. At the smoke database's short durati
 
 ## Staged transfer methods and their timing
 
-Both staged methods follow [SPEC section 2](../docs/SPEC.md): a fresh full `pg_basebackup` S is captured on the source side, and the output O is built from S and the old copy B without modifying B. O is first verified with `pg_verifybackup --manifest-path S/backup_manifest O`. That alone does not show that O matches S. PostgreSQL 17.11's tool skips `backup_manifest`, `postgresql.auto.conf`, `recovery.signal`, `standby.signal`, the `pg_wal` entries outside the backup's WAL range and empty directories. It also reads straight through an O that is a symlink to S or hard links into it.
+Both staged methods follow [SPEC section 2](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/docs/SPEC.md): a fresh full `pg_basebackup` S is captured on the source side, and the output O is built from S and the old copy B without modifying B. O is first verified with `pg_verifybackup --manifest-path S/backup_manifest O`. That alone does not show that O matches S. PostgreSQL 17.11's tool skips `backup_manifest`, `postgresql.auto.conf`, `recovery.signal`, `standby.signal`, the `pg_wal` entries outside the backup's WAL range and empty directories. It also reads straight through an O that is a symlink to S or hard links into it.
 
 So `run_backup` then runs the harness's output check, [`output_check.py`](output_check.py), for every method registered with `output_matches_capture`. The check runs under the method's `python` tool, wherever the method's commands run (inside the runner container for HammerDB). O must be a real directory, not a symlink, and must not overlap S or B. No entry of O may be the same file (device and inode) as an entry of S or B, have a second hard link, or be a symlink into S or B. O must also hold exactly S's relative paths and types, with byte-identical files (streamed in 1 MiB chunks) and identical symlink targets. Any difference fails the run as `FAIL_VERIFY`. The first differences are listed in `verification.error` and in full in `verification.output_check`. A transfer that leaves any of B's content in O, or publishes O as a link to S, therefore fails.
 
@@ -57,7 +57,7 @@ Status adds `FAIL_PREPARE` and `FAIL_TRANSFER` to the existing failure states, a
 
 The two staged methods are therefore not timed on the same terms. `rsync_staged`'s untimed preparation copies B into O, so its timer covers only rsync's in-place update. `pg_delta_staged` has no preparation and builds O from B and S inside its timed transfer, copying every reused page. Their `method_seconds` and `time_to_verified_seconds` are not a like-for-like comparison. `report_native` adds a "preparation + method seconds" column (`preparation_seconds + method_seconds`) for that; elsewhere, add the `transfer_stats.preparation` durations to `method_seconds`.
 
-`method_seconds` is wall time from the start of capture to the end of the transfer, including the gap between them; `time_to_verified_seconds` adds verification. Every run so far keeps S, B and O on one host, so the byte counts are the tools' own transfer-stream counters, with no network crossed. rsync's are protocol-stream bytes for a local push (sent is source to destination) and exclude SSH/TCP framing. pgdelta's are whatever its statistics file reports. Neither replaces the independent link observer planned in [PLAN.md](../docs/PLAN.md#interfaces-to-agree-at-the-sync).
+`method_seconds` is wall time from the start of capture to the end of the transfer, including the gap between them; `time_to_verified_seconds` adds verification. Every run so far keeps S, B and O on one host, so the byte counts are the tools' own transfer-stream counters, with no network crossed. rsync's are protocol-stream bytes for a local push (sent is source to destination) and exclude SSH/TCP framing. pgdelta's are whatever its statistics file reports. Neither replaces the independent link observer planned in [PLAN.md](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/docs/PLAN.md#interfaces-to-agree-at-the-sync).
 
 ## Adding a method
 
@@ -71,7 +71,7 @@ Our account-transfer fixture already uses PostgreSQL's existing **pgbench**, not
 
 Do not replace one with the other or treat their scores as interchangeable. pgbench TPS is not HammerDB new orders per minute (NOPM). Do not force pgbench's offered-rate percentages onto HammerDB's virtual-user-driven load without a separate calibration. Record warehouses, virtual users, all-warehouse behavior, rampup and measurement windows. Sam's scripts enable `pg_allwarehouse`; default home-warehouse sizing advice must be interpreted with that setting in mind. [HammerDB sizing guidance](https://www.hammerdb.com/docs/ch03s07.html)
 
-The current exact-data restore checker is specific to the account-transfer fixture. Adding HammerDB to the recovery acceptance gate requires an expected-state export/checker covering its schema and a declared recovery point. Importing the scripts alone does not provide that guarantee. The full HammerDB performance matrix remains to be automated and rerun with retained raw evidence.
+The current exact-data restore checker is specific to the account-transfer fixture. Adding HammerDB to the recovery acceptance gate requires an expected-state export/checker covering its schema and a declared recovery point. Importing the scripts alone does not provide that guarantee. This harness's full HammerDB performance matrix was not automated; the cloud HammerDB runs behind the December results are bench/hammer.py's.
 
 ## Existing tools to reuse
 
@@ -82,7 +82,7 @@ The current exact-data restore checker is specific to the account-transfer fixtu
 | HammerDB | Sam's schema builder and workload scripts retained for the larger application benchmark. Do not implement a new TPC-C-like generator. |
 | Docker / Compose | Shared environment packaging and lifecycle; optional on a machine with matching tools installed. |
 | [rsync](https://download.samba.org/pub/rsync/rsync.1) | Registered as `rsync_staged`: delta mode forced with `--no-whole-file` on frozen staged inputs, with basis-copy, transfer and verification work recorded separately. Do not synchronize changing live PGDATA and call it a valid backup. The SPEC's in-backup-mode rsync variant is not implemented. |
-| [pgBackRest](https://pgbackrest.org/user-guide.html) | Later production-backup comparison; supports established backup/restore workflows. Keep its repository, compression and recovery semantics explicit. It is a comparison target, not the custom algorithm. |
+| [pgBackRest](https://pgbackrest.org/user-guide.html) | Not compared: the benchmark design of November 28 compares with `pg_basebackup` only. |
 | [sysstat](https://sysstat.github.io/) (`pidstat`, `iostat`) | Reuse process and device observations when implementing resource instrumentation; account for child/server processes and observer overhead. |
 | Linux interface counters / packet capture | Count the designated backup link in both directions. Container-wide traffic may include workload traffic, and summing both endpoints double-counts the same bytes. Validate the observer before claiming savings. |
 | [iperf3](https://software.es.net/iperf/) | Calibrate the test link before backup runs. It is not a measurement of bytes sent by the backup itself. |
@@ -97,11 +97,11 @@ Both runner images now come from **one Dockerfile**: `--target cli` for the conf
 
 CPU/memory limits are limits, not exclusive reservations of physical hardware. Separate containers can still compete for the same CPU, cache, network and disk; separate Docker volumes do not imply separate disks. Docker Desktop also adds its VM environment. Final claims require a documented host, storage and topology, whether containers are used or not. [Docker resource controls](https://docs.docker.com/engine/containers/resource_constraints/)
 
-No cloud provisioning is part of this consolidation; cloud runs use `infra/gcp/`.
+No cloud provisioning is part of this consolidation; cloud runs use [bench/](../bench/README.md).
 
 ## Completion still required
 
-The combined code is a working integration foundation. It is not the completed baseline release: finish the HammerDB recovery oracle and workload coordination, matched no-backup windows, network/resource observers, calibrated scales and repeated controlled runs. See [BASELINE-GATE.md](BASELINE-GATE.md). Candidate optimization follows that release.
+The combined code is a working integration foundation. It is not the completed baseline release: finish the HammerDB recovery oracle and workload coordination, matched no-backup windows, network/resource observers, calibrated scales and repeated controlled runs. See [BASELINE-GATE.md](BASELINE-GATE.md). That release was not finished: pgdelta's comparison and optimization went ahead with bench/ instead.
 
 ## Where to implement the proposed tool
 
@@ -113,7 +113,7 @@ This decision concerns the eventual delta algorithm, not the Python experiment r
 | Modify the PostgreSQL client | Change `pg_basebackup` or reuse its implementation. | Reuses existing client plumbing; filtering bytes after they crossed the measured link cannot save that transfer. |
 | Modify PostgreSQL server/protocol | Add selection or transfer behavior where the server produces the backup. | Can avoid earlier work or transfer, but requires a custom server build and broader recovery/protocol testing. |
 
-Engineering recommendation: first prototype a standalone helper against completed, immutable backups captured on the source side. Reuse standard capture/recovery tools and include staging costs in end-to-end results. Compare against full transfer and rsync before inventing new transport infrastructure. Revisit server integration if the measured bottleneck or agreed deployment target justifies it. This is a recommendation, not a finalized team decision.
+Engineering recommendation: first prototype a standalone helper against completed, immutable backups captured on the source side. Reuse standard capture/recovery tools and include staging costs in end-to-end results. Compare against full transfer and rsync before inventing new transport infrastructure. Revisit server integration if the measured bottleneck or agreed deployment target justifies it. This was a recommendation, not a team decision. pgdelta began as such a helper (`--source-kind backup`), then came to read the running primary directly (`--source-kind live`), with no staged capture.
 
 ```mermaid
 flowchart LR
@@ -125,6 +125,6 @@ flowchart LR
   R --> V[Verify and test restore]
 ```
 
-This diagram is a proposed implementation, not a completed feature. Source-side placement matters: capturing a full backup across the same constrained link before deduplicating it would defeat the intended network savings. PostgreSQL's backup protocol handles the running database; ordinary synchronization of changing live PGDATA is not a substitute. See [pg_basebackup](https://www.postgresql.org/docs/17/app-pgbasebackup.html) and the [replication protocol](https://www.postgresql.org/docs/17/protocol-replication.html).
+This diagram is the proposed staged design: pgdelta builds it with `--source-kind backup`, and its live mode reads the running source without the staged capture. Source-side placement matters: capturing a full backup across the same constrained link before deduplicating it would defeat the intended network savings. PostgreSQL's backup protocol handles the running database; ordinary synchronization of changing live PGDATA is not a substitute. See [pg_basebackup](https://www.postgresql.org/docs/17/app-pgbasebackup.html) and the [replication protocol](https://www.postgresql.org/docs/17/protocol-replication.html).
 
 Self-review on October 9 covered shared phase order, failure propagation, timing boundaries, restore verdicts, basis/output isolation, packaging and CI evidence. It found and fixed the checksum-disabled integrity loophole above. Unit regression cases cover the CLI/shared API and imported bases; the real PostgreSQL CLI smoke also checks that an unchecksummed basis is rejected before capture. Active-cutoff correctness, transport accounting and controlled performance remain the explicit release gaps described above.

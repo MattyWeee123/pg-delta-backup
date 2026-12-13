@@ -1,8 +1,8 @@
 # Benchmark and restore plan
 
-[Cloud CPU, memory, disk and network results from November 20, 2026](evidence/2026-11-20-cloud-resources-hot/README.md) compare full basebackup with both pgdelta modes.
+[Cloud CPU, memory, disk and network results from November 20, 2026](evidence/2026-11-20-cloud-resources-hot/README.md) compare full basebackup with both pgdelta modes. They are history: the latest results (December 8) are in [docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](../docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md).
 
-Status: overall experiment design. The [native runner](NATIVE.md) now executes a limited real PostgreSQL smoke matrix; the controlled baseline release is still incomplete. See the [baseline release gate](BASELINE-GATE.md) for the distinction.
+Status: overall experiment design. The [native runner](NATIVE.md) now executes a limited real PostgreSQL smoke matrix; the controlled baseline release is still incomplete. See the [baseline release gate](BASELINE-GATE.md) for the distinction. pgdelta's comparison with `pg_basebackup` was run with [bench/](../bench/README.md) instead, with `pg_basebackup` as the only baseline.
 Sponsor direction from the supplied chats: active workload, time/network/application-impact comparison, team-defined scales and a custom correctness benchmark.
 Do not compare an already staged custom source against an end-to-end baseline without also reporting staging cost.
 
@@ -40,7 +40,7 @@ The large case is conditional on storage and approved budget; account for multip
 Keep database size and workload intensity as separate dimensions.
 Calibrate sustainable transaction rate without backup, then test low/medium/high offered rates at roughly 25%, 50% and 75% of that rate with fixed client/resource settings and a declared mix.
 Record achieved rate, queued/dropped/failed requests and latency so offered load is not confused with completed work.
-These are proposed experimental levels, not sponsor-defined requirements or established results.
+These are proposed experimental levels, not sponsor-defined requirements or established results. The design that was run (November 28) used 50 and 500 GB.
 
 For each chosen size/load case, show backup duration, total link traffic, throughput loss and p95 latency change.
 Use the matching no-backup run as the denominator for application degradation:

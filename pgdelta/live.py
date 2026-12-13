@@ -814,8 +814,9 @@ class Reader:
         """Read `path` strictly from the live directory (WAL): it must not change; `check(fd)` vets it first."""
         self.strict[path] = check
 
-    def hash(self, entry):
-        """The hash tree (with leaves) of what is read for `entry`, always of entry.size bytes."""
+    def hash(self, entry, mask=None):
+        """The hash tree (with leaves) of what is read for `entry`, always of entry.size bytes. `mask` (kind, level)
+        hashes a data file's pages in their canonical forms (--page-mask); pg_control and the WAL are never masked."""
         path = entry.path
         if path == CONTROL_FILE and path not in self.pinned:
             self.pin(path, self._read_control(entry))
@@ -826,7 +827,7 @@ class Reader:
             return tree
         if path in self.strict:
             return self._hash_strict(entry)
-        return self._hash_lenient(entry)
+        return self._hash_lenient(entry, mask)
 
     def open(self, entry):
         return _Handle(self, entry)
@@ -909,14 +910,14 @@ class Reader:
             os.close(fd)
         return self._tree(entry.size, parts)
 
-    def _hash_lenient(self, entry):
+    def _hash_lenient(self, entry, mask=None):
         """A data file at its listed length: what it gained since is not read, what it lost reads as zeros."""
         path, size = self.data_root / entry.path, entry.size
         try:
             fd = open_regular(path)
         except FileNotFoundError:
             self.counts['files_vanished'] += 1
-            return self._hash_padded(None, size)
+            return self._hash_padded(None, size, mask)
         try:
             actual = os.fstat(fd).st_size
             if actual > size:
@@ -924,7 +925,8 @@ class Reader:
             if actual >= size:
                 try:
                     parts = self.pool.node_digests(path, fd, size, self.hasher, self.block, self.node_blocks,
-                                                   range(node_count(size, self.block, self.node_blocks)), True)
+                                                   range(node_count(size, self.block, self.node_blocks)), True,
+                                                   mask=mask)
                     return self._tree(size, parts)
                 except _SizeChanged:
                     pass  # shrank meanwhile: read it again through this descriptor, zeros past its end
@@ -932,11 +934,11 @@ class Reader:
                     # A worker reopens the file by path: removed (ENOENT) or replaced (ESTALE) meanwhile.
                     if exc.errno not in (errno.ENOENT, errno.ESTALE):
                         raise
-            return self._hash_padded(fd, size)
+            return self._hash_padded(fd, size, mask)
         finally:
             os.close(fd)
 
-    def _hash_padded(self, fd, size):
+    def _hash_padded(self, fd, size, mask=None):
         """The tree of `size` bytes read page by page through `fd` (None: none), zeros past its end."""
         block, hasher = self.block, self.hasher
         width = self.node_blocks * DIGEST_SIZE
@@ -947,7 +949,7 @@ class Reader:
             if len(data) < length:
                 short = True
                 data += bytes(length - len(data))
-            leaf = hasher.leaf(data)
+            leaf = hasher.leaf(data, mask)
             pending += leaf
             leaves += leaf
             if len(pending) == width:
