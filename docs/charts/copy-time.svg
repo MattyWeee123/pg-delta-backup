@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" width="960" height="490" role="img" aria-label="108.8 s; 478.7 s" font-family="Arial, Helvetica, sans-serif">
+<rect width="960" height="490" fill="#ffffff"/>
+<text transform="translate(22,232.0) rotate(-90)" text-anchor="middle" font-size="14" fill="#52514e">Copy time (s), lower is better</text>
+<text x="78" y="40" font-size="21" font-weight="700" fill="#0b0b0b">50 GB: pgdelta 1.60× faster</text>
+<text x="68" y="377.0" text-anchor="end" font-size="13" fill="#52514e">0</text>
+<line x1="78" x2="458" y1="316.0" y2="316.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="68" y="321.0" text-anchor="end" font-size="13" fill="#52514e">50</text>
+<line x1="78" x2="458" y1="260.0" y2="260.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="68" y="265.0" text-anchor="end" font-size="13" fill="#52514e">100</text>
+<line x1="78" x2="458" y1="204.0" y2="204.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="68" y="209.0" text-anchor="end" font-size="13" fill="#52514e">150</text>
+<line x1="78" x2="458" y1="148.0" y2="148.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="68" y="153.0" text-anchor="end" font-size="13" fill="#52514e">200</text>
+<line x1="78" x2="458" y1="92.0" y2="92.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="68" y="97.0" text-anchor="end" font-size="13" fill="#52514e">250</text>
+<path d="M114.1,372.0 V254.1 Q114.1,250.1 118.1,250.1 H227.9 Q231.9,250.1 231.9,254.1 V372.0 Z" fill="#2a78d6"/>
+<text x="173.0" y="241.1" text-anchor="middle" font-size="17" fill="#0b0b0b">108.8 s</text>
+<text x="173.0" y="398" text-anchor="middle" font-size="17" fill="#0b0b0b">pgdelta</text>
+<path d="M304.1,372.0 V180.7 Q304.1,176.7 308.1,176.7 H417.9 Q421.9,176.7 421.9,180.7 V372.0 Z" fill="#eb6834"/>
+<text x="363.0" y="167.7" text-anchor="middle" font-size="17" fill="#0b0b0b">174.4 s</text>
+<text x="363.0" y="398" text-anchor="middle" font-size="17" fill="#0b0b0b">pg_basebackup</text>
+<line x1="78" x2="458" y1="372" y2="372" stroke="#52514e" stroke-width="1.2"/>
+<text x="558" y="40" font-size="21" font-weight="700" fill="#0b0b0b">500 GB: pgdelta 1.97× faster</text>
+<text x="548" y="377.0" text-anchor="end" font-size="13" fill="#52514e">0</text>
+<line x1="558" x2="938" y1="316.0" y2="316.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="548" y="321.0" text-anchor="end" font-size="13" fill="#52514e">250</text>
+<line x1="558" x2="938" y1="260.0" y2="260.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="548" y="265.0" text-anchor="end" font-size="13" fill="#52514e">500</text>
+<line x1="558" x2="938" y1="204.0" y2="204.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="548" y="209.0" text-anchor="end" font-size="13" fill="#52514e">750</text>
+<line x1="558" x2="938" y1="148.0" y2="148.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="548" y="153.0" text-anchor="end" font-size="13" fill="#52514e">1,000</text>
+<line x1="558" x2="938" y1="92.0" y2="92.0" stroke="#d9d8d4" stroke-width="1"/>
+<text x="548" y="97.0" text-anchor="end" font-size="13" fill="#52514e">1,250</text>
+<path d="M594.1,372.0 V268.8 Q594.1,264.8 598.1,264.8 H707.9 Q711.9,264.8 711.9,268.8 V372.0 Z" fill="#2a78d6"/>
+<text x="653.0" y="255.8" text-anchor="middle" font-size="17" fill="#0b0b0b">478.7 s</text>
+<text x="653.0" y="398" text-anchor="middle" font-size="17" fill="#0b0b0b">pgdelta</text>
+<path d="M784.1,372.0 V164.9 Q784.1,160.9 788.1,160.9 H897.9 Q901.9,160.9 901.9,164.9 V372.0 Z" fill="#eb6834"/>
+<text x="843.0" y="151.9" text-anchor="middle" font-size="17" fill="#0b0b0b">942.4 s</text>
+<text x="843.0" y="398" text-anchor="middle" font-size="17" fill="#0b0b0b">pg_basebackup</text>
+<line x1="558" x2="938" y1="372" y2="372" stroke="#52514e" stroke-width="1.2"/>
+<text x="22" y="428" font-size="12.5" fill="#52514e">HammerDB TPROC-C, 256 users; two n2-highmem-16 VMs, 16 local SSDs each; PostgreSQL 17; one session per size, Dec 7-8, 2026.</text>
+<text x="22" y="447" font-size="12.5" fill="#52514e">pgdelta refreshes the old copy in place (page mask m1); pg_basebackup copies everything (-X stream, fast checkpoint).</text>
+<text x="22" y="466" font-size="12.5" fill="#52514e">Every copy recovered, started, and passed the TPC-C consistency checks and pg_amcheck.</text>
+</svg>
