@@ -18,3 +18,4 @@ demo-work/
 pgdelta/_native.so
 pgdelta/_native.dylib
 pgdelta/_native.*.tmp
+.DS_Store
