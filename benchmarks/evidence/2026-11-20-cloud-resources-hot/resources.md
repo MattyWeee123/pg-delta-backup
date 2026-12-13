@@ -1,5 +1,7 @@
 # Cloud resource measurements
 
+Dated record (2026-11-20): describes the design and results of that time; the current state is in the [README](../../../README.md).
+
 Medians across the recorded repetitions. CPU, disk and network are VM/device counters inside the backup interval. Counter values at interval boundaries are linearly interpolated between 100 ms samples. Memory peaks are sampled. Process RSS sums can count shared pages multiple times. Copy verification after the backup timer is excluded.
 
 | Method | Runs | Time (s) | Source CPU (core-s) | Destination CPU (core-s) | Source CPU (%) | Destination CPU (%) |

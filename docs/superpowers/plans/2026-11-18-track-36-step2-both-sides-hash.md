@@ -1,5 +1,7 @@
 # Both sides hash at the same time (track #36, step 2) Implementation Plan
 
+Dated record (2026-11-18): describes the design of that time; the current state is in [pgdelta/README.md](../../../pgdelta/README.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Remove the request/reply dependency entirely — the receiver streams B's digests unasked while the sender hashes S, so no round trip remains per batch or per chunk.

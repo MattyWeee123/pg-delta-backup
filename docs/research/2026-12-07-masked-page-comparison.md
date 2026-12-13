@@ -1,5 +1,7 @@
 # Masked page comparison: correctness argument and build plan
 
+Dated record (2026-12-07): the plan as written that day, with its steps' results added through December 7. M1 was since built and is the default for live sources; M2 was not built. The current state is in [pgdelta/README.md](../../pgdelta/README.md).
+
 Written 2026-12-07, after the VM classification run `hdb50-lssd-pageclass`. Owner's yes to write it: Dec 7 ("Yes,
 write it"). Nothing here is built. Each step below still needs the owner's yes before it is built or run.
 

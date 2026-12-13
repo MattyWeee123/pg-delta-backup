@@ -27,11 +27,12 @@ One run at a time. The page only accepts requests from itself.
 
 ## The laptop race
 
-`python -m viz race [--scale 50] [--change hot|uniform]` builds a PostgreSQL database (PostgreSQL 17 or 18), copies it as the old copy, and changes 1% of the rows. Then it runs two lanes one after the other, so they don't compete for the laptop's disk:
+`python -m viz race [--scale 50] [--change hot|uniform]` builds a PostgreSQL database (PostgreSQL 17 or 18), copies it as the old copy, and changes 1% of the rows. Then it runs three lanes one after the other, so they don't compete for the laptop's disk:
 1. `pg_basebackup` copies everything;
-2. pgdelta refreshes the old copy.
+2. pgdelta builds a new copy from the old one;
+3. pgdelta refreshes a copy of the old copy in place.
 
-Finally it starts the refreshed copy and compares its rows with the source. The page shows each lane live as it runs, then replays both side by side. Runs are saved in `runs/` (not committed).
+Finally it starts each pgdelta copy and compares its rows with the source. The page shows each lane live as it runs, then replays them side by side. Runs are saved in `runs/` (not committed).
 
 On a laptop there's no network, so judge pgdelta by bytes and correctness there: in one run at scale 50, pgdelta in place took 0.59 s against `pg_basebackup`'s 0.94 s and sent 16 MB against 817 MB. Each pgdelta lane's copy is started and checked.
 
@@ -45,7 +46,7 @@ On a laptop there's no network, so judge pgdelta by bytes and correctness there:
 
 A lane is a file of JSON lines (see `pgdelta/events.py`):
 - `start`, with `total_bytes`;
-- `progress`, about every 0.1 s, with any of `bytes_read`, `bytes_sent`, `round_trips`, `chunks_same`, `chunks_changed` and `chunks_new`. There is no `chunks_asked`, `copy_runs` or `digest_waits` in the live stream — those are in the final stats only. `chunks_same`/`chunks_changed`/`chunks_new` update as each chunk is compared, so there's no batch-flush lag any more; `round_trips` here no longer scales with chunks at all under the streamed engine (#36 step 2), so it stays a handful for the whole run regardless of database size. The page draws one dot per `round_trips` increment and labels it as the sender stopping to wait for a digest: nothing is asked for, so a dot is a stall, not a question.
+- `progress`, about every 0.1 s, with any of `bytes_read`, `bytes_sent`, `round_trips`, `chunks_same`, `chunks_changed` and `chunks_new`. pgdelta writes `bytes_read`, `bytes_sent`, `chunks_same` (pages reused) and `chunks_changed` (pages sent), with `chunks_new` always 0, plus `files_done`, `phase` and `pipe` (its queues and waits); it writes no `round_trips`. The page draws one dot per `round_trips` increment, for a tool that writes it.
 - optionally `gauges`, with `link_MBps`, `src_read_MBps`, `dst_read_MBps` and `dst_write_MBps`;
 - `done`, with `elapsed`.
 

@@ -1,5 +1,7 @@
 # Track #36 — pipelining: design
 
+Dated record (2026-11-18): describes the design of that time; the current state is in [pgdelta/README.md](../../../pgdelta/README.md).
+
 Status: **approved** by the owner, November 18, 2026. Scoped with step 3 (#19) gated on a funded
 shaped-latency session; steps 1 and 2 proceed now.
 

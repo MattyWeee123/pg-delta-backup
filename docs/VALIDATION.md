@@ -1,6 +1,9 @@
 # Validation performed
 
 Latest update: October 29, 2026. The controlled performance baseline remains incomplete.
+This page covers the team's benchmark harness (benchmarks/). pgdelta's own tests are
+listed in [pgdelta/README.md](../pgdelta/README.md), and its VM comparison with `pg_basebackup` is in
+[research/2026-12-08-pgdelta-vs-pg-basebackup.md](research/2026-12-08-pgdelta-vs-pg-basebackup.md).
 
 ## Native active-cutoff oracle, October 29, 2026
 
@@ -123,7 +126,7 @@ No new implementation or database validation is claimed by that documentation up
 - Eleven unittest cases passed, including 100 seeded randomized edit trials and multiple edit-shape/chunk-size combinations.
 - Exact reconstruction checked for all nine reported demo scenarios.
 - Corrupt literal data, changed reused basis bytes, truncated transfer, invalid ranges, output overrun and wrong target digest are rejected by the educational reconstruction function.
-- Raw demo output is saved in [example-results.json](../experiments/example-results.json).
+- Raw demo output is saved in [example-results.json](https://github.com/MattyWeee123/pg-delta-backup/blob/archive/v1-research/experiments/example-results.json).
 
 ## What the example shows
 
@@ -276,4 +279,4 @@ The repository is public by the project lead's choice.
 The local repository tracks origin/main.
 GitHub Actions results are available on the [Actions page](https://github.com/MattyWeee123/pg-delta-backup/actions).
 The [publication workflow run](https://github.com/MattyWeee123/pg-delta-backup/actions/runs/36779762833) passed the experiment tests and demo on GitHub's Ubuntu runner.
-The backlog remains draft issue text; GitHub issues and teammate write-access invitations have not been created.
+At that checkpoint the backlog was draft issue text, with no GitHub issues or collaborators; both were added later.

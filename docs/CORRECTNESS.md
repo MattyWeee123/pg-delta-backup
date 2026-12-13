@@ -2,7 +2,10 @@
 
 Status: proposed product-wide guarantee based on sponsor chat. The native runner
 implements the single-timeline fixture check described below; that does not
-certify this guarantee for arbitrary schemas or deployments.
+certify this guarantee for arbitrary schemas or deployments. pgdelta did not
+adopt it as written: since December 1, 2026 its bar is `pg_basebackup`'s (page
+checksums, `backup_manifest`, WAL replay), and the VM benchmark starts each copy
+and checks TPC-C's consistency conditions and `pg_amcheck`.
 
 ## Implemented native active-cutoff check (October 29, 2026)
 
@@ -131,7 +134,7 @@ Explicitly define supported schema/features, canonical encodings and limitations
 
 Updated October 22, 2026 from [the state-of-the-art research](research/state-of-the-art.md).
 
-- **Verification proves integrity, not freshness.** A stale page from an older state still carries a valid page checksum, and `pg_verifybackup` checks files against the manifest, not against the source's current state. PostgreSQL's own incremental backup silently omitted changed visibility-map pages until 17.11/18.6 (August 2026), and the checks above didn't catch it. A post-refresh re-hash against the source's hash tree, plus restore and data comparison, is required.
+- **Verification proves integrity, not freshness.** A stale page from an older state still carries a valid page checksum, and `pg_verifybackup` checks files against the manifest, not against the source's current state. PostgreSQL's own incremental backup silently omitted changed visibility-map pages until 17.11/18.6 (August 2026), and the checks above didn't catch it. The research called for a post-refresh re-hash against the source's hash tree, plus restore and data comparison; on December 1 the owner dropped pgdelta's re-hash, leaving `pg_basebackup`'s checks.
 - **Gate on identity before reusing anything.** Compare system identifier, major and catalog version, block and segment size, and checksum state. Check that the old copy's redo timeline lies in the source's history. After `pg_upgrade` the timeline restarts at 1, so the system identifier is what tells clusters apart.
 - **If page LSNs are ever used as a hint, the threshold is the old copy's redo point**, not its end or replay position. Every page at or above it must be sent.
 - **Turn each documented failure into a regression test:**

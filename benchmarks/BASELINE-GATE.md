@@ -15,12 +15,12 @@ The research question is whether reusing an older backup at the destination redu
 | Active workload, no measured backup | What is normal application throughput and latency? | Smoke control exists; matched-window degradation calculation remains pending. |
 | Full pg_basebackup | What does the standard complete backup cost? | Local capture, verification and isolated restore run. |
 | Native incremental plus pg_combinebackup | How well does PostgreSQL's existing block-change solution do? | Local capture, input verification, combination, final verification and restore run. |
-| Full transfer and rsync of the same frozen backup | Is a custom transfer algorithm better than copying everything or an existing delta tool? | Planned; must use separate measured transport processes and immutable inputs. Use `rsync --checksum --no-whole-file --inplace --block-size=8192`. |
-| `pg_probackup catchup -b DELTA` and WAL-G `catchup-send` / `catchup-receive` | How do the closest live-source competitors, which trust page LSNs and file times, compare? | Planned (added October 22 from [the research](../docs/research/state-of-the-art.md)). |
-| pgBackRest backup, then `restore --delta` | How does hash-verified restore from a repository (two hops) compare? | Planned (added October 22). |
-| Source capture plus the custom tool | Does our complete approach improve Ben's metrics? | Not implemented. Source staging belongs inside the end-to-end cost. |
+| Full transfer and rsync of the same frozen backup | Is a custom transfer algorithm better than copying everything or an existing delta tool? | `rsync_staged` is registered ([CONSOLIDATION.md](CONSOLIDATION.md)) on immutable inputs on one host, with `rsync --checksum --no-whole-file --inplace --block-size=8192`; a full transfer and separate measured transport processes were not built. |
+| `pg_probackup catchup -b DELTA` and WAL-G `catchup-send` / `catchup-receive` | How do the closest live-source competitors, which trust page LSNs and file times, compare? | Not run (added October 22 from [the research](../docs/research/state-of-the-art.md)): the benchmark design of November 28 compares with `pg_basebackup` only. |
+| pgBackRest backup, then `restore --delta` | How does hash-verified restore from a repository (two hops) compare? | Not run (added October 22), as above. |
+| Source capture plus the custom tool | Does our complete approach improve Ben's metrics? | `pg_delta_staged` runs pgdelta on a staged capture here, on one host. pgdelta's VM comparison reads the running source directly, with no staging ([docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](../docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md)). Source staging belongs inside the end-to-end cost. |
 
-Run each comparison at several link speeds (roughly 100 Mbps, 1 Gbps, 10 Gbps and an unthrottled LAN). The research predicts the tool wins on slow or costly links and loses to a parallel full copy on very fast ones, so the result to report is the crossover point.
+Run each comparison at several link speeds (roughly 100 Mbps, 1 Gbps, 10 Gbps and an unthrottled LAN). The research predicts the tool wins on slow or costly links and loses to a parallel full copy on very fast ones, so the result to report is the crossover point. (The design that was run, November 28, caps no link.)
 
 PostgreSQL 17's incremental backup needs an earlier backup and WAL summaries. Its incremental artifact must be combined before it can be restored. Include that reconstruction work in a comparison of usable backups; retain capture-only timing as a separate diagnostic. See [PostgreSQL's documentation](https://www.postgresql.org/docs/17/app-pgbasebackup.html).
 
@@ -40,7 +40,7 @@ The smoke runner records local durations, file sizes, transaction logs, sampled 
 
 Start with the deterministic account-transfer fixture because every committed transaction has a simple invariant: balances change but their total stays constant. An audit row in the same transaction, reconciled against external successful transaction logs, adds another check. This is a synthetic OLTP-like workload, not TPC-C and not a NOPM benchmark. Sam’s HammerDB TPROC-C scripts now provide the richer application workload. Add their recovery oracle and matched observation windows, and retain localized versus distributed change cases to avoid tuning for one convenient fixture.
 
-Keep size, change amount and application load separate. Initial scale proposals are approximately 1 GiB, 10 GiB and 50 GiB of measured cluster data. These are not sponsor requirements; the 50 GiB case is conditional on space and budget. The present 20,000-row fixture is much smaller and is labeled smoke, not small-scale performance.
+Keep size, change amount and application load separate. Initial scale proposals are approximately 1 GiB, 10 GiB and 50 GiB of measured cluster data. These are not sponsor requirements; the 50 GiB case is conditional on space and budget. The design that was run used 50 and 500 GB. The present 20,000-row fixture is much smaller and is labeled smoke, not small-scale performance.
 
 First calibrate sustainable no-backup transaction rate on the chosen hardware. Then freeze offered loads near 25%, 50% and 75% of that measured rate, subject to a declared latency and failure criterion. At a fixed offered rate, a backup may increase latency while TPS barely changes. Retain scheduling lag and unsuccessful requests. Test 0%, 1%, 10% and 100% changes to a defined row set separately; row-change fraction is not the same as changed physical-block fraction.
 
@@ -50,7 +50,7 @@ Pilot one size, one moderate load and one change level before expanding. Select 
 
 GCP can supply a shared source machine, destination machine, controlled network and reproducible disks for later experiments. It is a place to run the lab, not the benchmark itself. A suitable existing isolated Linux machine can also qualify the harness. Hosted CI is useful for low-cost correctness checks; its hardware variation and current single-container topology do not establish a controlled cross-host performance baseline.
 
-No GCP resources are created by this runner; cloud runs use `infra/gcp/`. A managed AlloyDB deployment is not assumed to support the physical-file experiment; validate AlloyDB Omni separately on an agreed build if required.
+No GCP resources are created by this runner; cloud runs use [bench/](../bench/README.md) (`python -m bench run --where gcp`). A managed AlloyDB deployment is not assumed to support the physical-file experiment; validate AlloyDB Omni separately on an agreed build if required.
 
 ## Completion gate before optimization
 
@@ -61,9 +61,9 @@ No GCP resources are created by this runner; cloud runs use `infra/gcp/`. A mana
 5. Run the chosen baseline matrix, retain every trial and publish reproducible raw evidence and charts with uncertainty limits.
 6. Keep the evaluator fixed when adding optimization candidates; require correctness first and use fresh matched baseline runs and reserved workloads for improvement claims.
 
-Full, incremental and no-backup reference results can be completed before the custom tool exists. The final sponsor comparison necessarily comes later, once that tool is runnable.
+Full, incremental and no-backup reference results can be completed before the custom tool exists. The final sponsor comparison came later, with bench/: [docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](../docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md).
 
-## Proposed relative weeks
+## Proposed relative weeks (the October plan, now past)
 
 | Week | Reviewable outcome |
 |---|---|

@@ -3,6 +3,7 @@
 Status: Sam’s workload and documented exploratory runs are retained in the consolidated benchmark.
 The figures below predate consolidation; they are single runs on one laptop, not a baseline.
 The current backup runner and Docker build are documented in [the shared runbook](../../README.md#running-the-consolidated-cli).
+The cloud HammerDB benchmark behind the December results is bench/hammer.py, not these scripts ([docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](../../../docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md)).
 
 TPROC-C is HammerDB's TPC-C derived OLTP workload: nine tables and the five TPC-C transactions
 (`neword`, `payment`, `delivery`, `ostat`, `slev`) as PostgreSQL stored procedures. It reports
@@ -176,8 +177,8 @@ docker cp hdb-run:/tmp/hdbxtprofile.log results/hammerdb/hdbxtprofile.log
 Retain the profile file if produced by the selected HammerDB version; a missing profile means
 latency is unavailable, not zero. Do not call an arbitrary time-profile statistic p95 without
 checking that version’s format and retaining enough raw observations. Keep run settings,
-image digests, backup result JSON and observation boundaries with these files. Automated matched
-window analysis and an exact recovery checker for the HammerDB schema remain to be implemented.
+image digests, backup result JSON and observation boundaries with these files. The driver below
+automates the matched windows; an exact recovery checker for the HammerDB schema remains unimplemented here.
 
 ## Automated matched-pair driver
 
@@ -253,4 +254,5 @@ host, which cannot see a capture written through `docker exec`, so the shared re
 The driver records `output_bytes_observed` separately rather than modifying the shared adapter.
 
 `network_bytes` stays null with a reason. Nothing here tests restore; the status remains
-`PASS_MANIFEST_ONLY` and a TPROC-C recovery oracle is still unimplemented.
+`PASS_MANIFEST_ONLY` and a TPROC-C recovery oracle is still unimplemented here (bench/hammer.py starts each
+copy and checks TPC-C's consistency conditions).

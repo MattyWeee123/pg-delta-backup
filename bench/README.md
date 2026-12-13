@@ -33,12 +33,15 @@ Flags or a JSON config; anything left out comes from the preset.
 | `link` | `full` | cloud: `full`, or a cap such as `1gbit` or `500mbit` (applied to both VMs) |
 | `machine`, `disk_type`, `disk_gb` | preset | cloud VM type, and its data disk at `/data` |
 | `zones` | `us-central1-a`, `-b` | cloud: source zone, destination zone |
+| `workload` | `pgbench` | `pgbench` (the 1% change above), or `hammerdb`: HammerDB TPROC-C on a third VM while each copy runs, with its options under `hammerdb` (bench/hammer.py) |
 
 **Presets:**
 - **`quick`:** two `n2-standard-4` VMs with 50 GB balanced disks, scale 50 (750 MB). About 7 minutes and $0.05.
 - **`baseline`:** the first phase's EXP-90 to EXP-92 setup. Two `n2d-highcpu-8` VMs (8 GB memory) with 150 GB balanced disks, and scale 600 (18 GB, bigger than memory), so results compare with that phase's.
 
 ## How a cloud run works
+
+With the `pgbench` workload (the `hammerdb` workload's design is in bench/hammer.py; the December results in [docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](../docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md) come from it):
 
 1. **Two Debian 13 VMs** are created in two zones, each with PostgreSQL 17 and a data disk at `/data`.
 2. **The source builds the database,** the destination takes the old copy with `pg_basebackup`, then the source changes 1% of the rows.
@@ -48,7 +51,7 @@ Flags or a JSON config; anything left out comes from the preset.
 
 **Guardrails:**
 - **Before anything is created:** a quota check, and a cost estimate (the VMs' hourly price times the expected duration from `bench/steps.py`). The launcher asks before a run over $1.
-- **One run at a time:** a run refuses to start while other benchmark VMs exist.
+- **One run at a time:** a run refuses to start while other benchmark VMs exist, unless started with `--alongside` (the quota is still checked against what they use).
 - **Expiry:** every VM is labelled `purpose=pg-delta-benchmark` with an expiry time, and `bench cleanup` deletes expired ones.
 - **Prices:** the dollar figures are rough list prices, a guide, not billing.
 
