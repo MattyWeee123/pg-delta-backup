@@ -10,9 +10,9 @@ Fixed before the runs (pre-registration kept with the runs, runs/_plans/vm-vs-pg
   the cut, the copy when the WAL-summary meter reads 10% of pages changed (or at once if a reading is already past),
   5 min after. Two n2-highmem-16, 16 local SSDs each, no link cap. Saved databases: 480 warehouses (49 GB) and 4,800
   (492 GB).
-- **Lanes, in one session per size:** pgdelta in place with --page-mask m1, then pg_basebackup (-X stream, fast
-  checkpoint). Before pg_basebackup's lane both VMs are staged afresh from the saved database (new in the bench,
-  224d7e8), so both lanes copy the same database from the same starting state.
+- **Lanes, in one session per size:** pgdelta in place with --page-mask m1, --hash sha256 and --jobs 8, then
+  pg_basebackup (-X stream, fast checkpoint). Before pg_basebackup's lane both VMs are staged afresh from the saved
+  database (new in the bench, 224d7e8), so both lanes copy the same database from the same starting state.
 - **Time:** measured on the machine doing the work, from just before the command starts to just after it exits.
 - **Copy check:** the copy recovers and starts; TPC-C consistency; pg_amcheck; the receiver checks every masked
   page it keeps against its checksum.

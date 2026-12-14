@@ -1,4 +1,4 @@
-"""Keyed digests for pages (leaves), 1 MiB nodes and whole files: BLAKE2b, or BLAKE3 or SHA-256 if asked for.
+"""Keyed digests for pages (leaves), 1 MiB nodes and whole files: BLAKE2b, BLAKE3 or SHA-256.
 
 The key is random per session, so page contents chosen by a database user
 cannot be crafted in advance to collide. Each level has its own BLAKE2b
@@ -9,13 +9,18 @@ session key in BLAKE3's key-derivation mode. It needs the blake3 package.
 SHA-256 (--hash sha256) is HMAC-SHA256 truncated to DIGEST_SIZE bytes, each
 level with its own key, HMAC-SHA256(session key, the level's context): on
 CPUs with SHA instructions (x86 SHA-NI, as on Ice Lake; ARMv8) OpenSSL hashes
-it faster than BLAKE2b.
+it faster than BLAKE2b. --hash auto (the CLI default) prefers SHA-256 where
+pgdelta's native core is built and the CPU has SHA instructions: the
+December 7-8, 2026 benchmarks against pg_basebackup hashed with it.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import os
+import platform
+import subprocess
+import sys
 
 from pgdelta import pagemask
 
@@ -50,9 +55,48 @@ def usable(algorithm):
     return algorithm in ALGORITHMS
 
 
+def sha_instructions():
+    """Whether this CPU has SHA-256 instructions (x86 SHA-NI, ARMv8 SHA2), which OpenSSL uses: without them SHA-256
+    hashes slower than BLAKE2b."""
+    machine = platform.machine().lower()
+    try:
+        if sys.platform == 'darwin':
+            if machine == 'arm64':
+                return True  # every Apple silicon CPU has them
+            features = subprocess.run(['sysctl', '-n', 'machdep.cpu.leaf7_features'], capture_output=True,
+                                      text=True, timeout=5).stdout
+            return 'SHA' in features.upper().split()
+        if sys.platform.startswith('linux'):
+            flags = set()
+            with open('/proc/cpuinfo', encoding='ascii', errors='replace') as cpuinfo:
+                for line in cpuinfo:
+                    name, _, value = line.partition(':')
+                    if name.strip().lower() in ('flags', 'features'):
+                        flags.update(value.split())
+            return 'sha_ni' in flags or 'sha2' in flags
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+def native_built():
+    """Whether pgdelta's native core is built and loads here (python -m pgdelta.native)."""
+    from pgdelta import native
+    return native.load() is not None
+
+
+def fast(algorithm):
+    """Whether `algorithm` hashes at full speed here, as --hash auto wants: SHA-256 only with the native core (one C
+    call per run of pages) on a CPU with SHA instructions, BLAKE3 with the blake3 package, BLAKE2b always."""
+    if algorithm == 'sha256':
+        return usable(algorithm) and native_built() and sha_instructions()
+    return usable(algorithm)
+
+
 def offer():
-    """What a sender asked for --hash auto offers, preferred first: BLAKE3 where it can hash here, then BLAKE2b."""
-    return [algorithm for algorithm in ('blake3', 'blake2b') if usable(algorithm)]
+    """What a sender asked for --hash auto offers, preferred first: SHA-256, BLAKE3 and BLAKE2b, each where it hashes
+    at full speed here (fast)."""
+    return [algorithm for algorithm in ('sha256', 'blake3', 'blake2b') if fast(algorithm)]
 
 
 def blake3_module():

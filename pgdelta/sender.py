@@ -765,8 +765,9 @@ class _Sender:
         self.directory_count, self.file_count = len(inventory.directories), len(inventory.files)
         self._events_start(inventory)
         key = self.key or new_key()
-        # --hash auto: offer BLAKE3 too where it can hash here; the receiver picks in ACCEPT, so the hasher and the
-        # pool start after it. With only BLAKE2b to offer, nothing is offered and the session is as before.
+        # --hash auto: offer SHA-256 and BLAKE3 too where they hash at full speed here (hashing.offer); the receiver
+        # picks in ACCEPT, so the hasher and the pool start after it. With only BLAKE2b to offer, nothing is offered
+        # and the session is as before.
         offered = offer() if self.hash_algorithm == 'auto' else None
         if offered == [DEFAULT_ALGORITHM]:
             offered, self.hash_algorithm = None, DEFAULT_ALGORITHM

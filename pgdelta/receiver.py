@@ -80,7 +80,7 @@ from pgdelta.events import EventLog
 from pgdelta.errors import (EXIT_TRANSFER_FAILURE, InvalidInput, PeerError, PgDeltaError,
                             ProtocolError, TransferError)
 from pgdelta.flush import DEFAULT_FSYNC, FSYNC_CHOICES, WRITEBACK_BYTES
-from pgdelta.hashing import (ALGORITHMS, DEFAULT_ALGORITHM, DIGEST_SIZE, KEY_SIZE, SUB_BLOCK, Hasher,
+from pgdelta.hashing import (ALGORITHMS, DEFAULT_ALGORITHM, DIGEST_SIZE, KEY_SIZE, SUB_BLOCK, Hasher, fast,
                              usable)
 from pgdelta.identity import gate, read_identity, reuse_policy
 from pgdelta.inventory import MODE_MASK, FileEntry, parse_entries, require_plain, scan
@@ -103,7 +103,8 @@ HELLO_KEYS = frozenset(('protocol_version', 'block', 'node_blocks', 'key', 'sour
                         'root_mode', 'directories', 'files'))
 # Only a live source's HELLO has it (pgdelta.live): files follow in one APPEND before COMPLETE.
 # hash: the digest algorithm, absent for BLAKE2b (EXP-29); hash_offer: what a sender with --hash auto can use,
-# preferred first, of which this receiver picks the first it can use and names it in ACCEPT.
+# preferred first, of which this receiver picks the first it hashes at full speed (else the first it can use) and
+# names it in ACCEPT.
 # page_mask (--page-mask, pgdelta.pagemask): {"level": 1, "files": [[file index, kind], ...], "checksums": null or
 # {"blocks_per_segment": N}}; this end hashes B's pages of those files in their canonical forms too, so a page
 # differing from S's only in hint fields is kept. With "checksums" (the source has data checksums), each such page of
@@ -697,7 +698,10 @@ class _Receiver:
             if ('hash' in hello or not isinstance(self.hash_offer, list) or not self.hash_offer
                     or any(item not in ALGORITHMS for item in self.hash_offer)):
                 raise ProtocolError(f'HELLO hash_offer must be a list of {", ".join(ALGORITHMS)}, without hash')
-            algorithm = next((item for item in self.hash_offer if usable(item)), None)
+            # The first offered hash this end hashes at full speed (SHA-256 needs the native core here too), else
+            # the first it can hash at all.
+            algorithm = (next((item for item in self.hash_offer if fast(item)), None)
+                         or next((item for item in self.hash_offer if usable(item)), None))
             if algorithm is None:
                 raise InvalidInput(f'none of the offered hashes {self.hash_offer} can be used here')
         try:

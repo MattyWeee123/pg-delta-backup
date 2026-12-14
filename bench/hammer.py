@@ -81,7 +81,7 @@ DEFAULTS = {
     'pg': {'max_connections': 400, 'shared_buffers': '32GB', 'effective_cache_size': '96GB',
            'max_wal_size': '64GB', 'checkpoint_timeout': '15min'},
     'pgdelta_jobs': 8,
-    'pgdelta_hash': 'blake2b',  # pgdelta's --hash: blake2b, blake3 or sha256 (HMAC-SHA256; SHA-NI on Ice Lake)
+    'pgdelta_hash': 'sha256',  # pgdelta's --hash: blake2b, blake3 or sha256 (HMAC-SHA256; SHA-NI on Ice Lake)
     'snapshots': None,        # {'s0': name, 'b': name}: start from a saved database instead of building it
     'save_snapshots': False,  # after the old copy, save the spare disks (S0, B) as snapshots for later runs
     'snapshot': None,         # a saved database (bench/hammer_build.py): both database disks start from it

@@ -4,7 +4,7 @@ A CMU student project with Google's AlloyDB team. **pgdelta** brings an old phys
 
 ## Results
 
-pgdelta against `pg_basebackup`, refreshing a stale standby of a primary under a heavy HammerDB TPROC-C load (256 users), on two n2-highmem-16 VMs with 16 local SSDs each, PostgreSQL 17, one session per size (December 7–8, 2026):
+pgdelta against `pg_basebackup`, refreshing a stale standby of a primary under a heavy HammerDB TPROC-C load (256 users), on two n2-highmem-16 VMs with 16 local SSDs each, PostgreSQL 17, one session per size (December 7–8, 2026). pgdelta hashed with HMAC-SHA256 in its C core (`--hash sha256`, which the default `auto` now picks where both ends can), with `--jobs 8` and page mask m1:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/copy-time-dark.svg">
@@ -41,7 +41,7 @@ Full write-up: [docs/research/2026-12-08-pgdelta-vs-pg-basebackup.md](docs/resea
 
 ![pgdelta's architecture](docs/slides/architecture.png)
 
-1. **Compare pages by position.** Both sides split each file into 8 KiB pages, grouped 128 to a 1 MiB node, and hash them with a keyed hash and a fresh key per session. The receiver sends its node digests. The sender asks for page digests only where a node differs, then sends only the pages that differ. Page *i* is compared only with page *i*, so no rolling hash is needed.
+1. **Compare pages by position.** Both sides split each file into 8 KiB pages, grouped 128 to a 1 MiB node, and hash them with a keyed hash (HMAC-SHA256 where the C core is built, else BLAKE3 or BLAKE2b) and a fresh key per session. The receiver sends its node digests. The sender asks for page digests only where a node differs, then sends only the pages that differ. Page *i* is compared only with page *i*, so no rolling hash is needed.
 2. **Hash both copies at once.** The source and the old copy are hashed at the same time, each on N worker processes, with files hashed ahead of the one being sent. A small C core hashes a whole run of pages per call and releases Python's lock while it does. A native send loop reads, checks page checksums, and sends.
 3. **Read a running primary the way pg_basebackup does.** The sender uses `pg_backup_start` with a temporary replication slot. During the copy, `pg_receivewal` streams the WAL to the destination. At the end the copy gets a `backup_label` and a `backup_manifest` that `pg_verifybackup` can check. The copy replays WAL from the backup's start checkpoint, so pages that changed during the copy come out right. This is the same correctness bar as `pg_basebackup`.
 4. **Ignore hint-bit noise (page mask m1).** PostgreSQL changes some page fields without logging them, such as hint flags and the prune xid. A page of the old copy that differs from the source only in those fields is kept rather than sent. The page LSN, PD_ALL_VISIBLE, xmin/xmax, commit hints and row data are never masked, and each kept page must pass its checksum. m1 is the default for a live source.
@@ -57,7 +57,7 @@ The trade-off: pgdelta reads and hashes both full copies, so it gains most when 
 python -m pgdelta.native
 ```
 
-Without the C core, pgdelta does the same work in Python, more slowly.
+Build it on both ends: with it, the default hash is HMAC-SHA256 in C, as in the results above. Without it, pgdelta does the same work in Python, more slowly.
 
 ### Try it on a laptop
 
@@ -103,7 +103,7 @@ When it finishes, `pg_verifybackup /data/B` checks the copy against its manifest
   - `--output O` builds a new copy instead of `--in-place`.
   - `--source-kind datadir` reads a cleanly stopped data directory.
   - `--jobs N` sets the number of hashing processes.
-  - `--hash` picks the keyed hash: `blake2b`, `blake3` or `sha256` (HMAC-SHA256).
+  - `--hash` picks the keyed hash. The default, `auto`, uses `sha256` (HMAC-SHA256 in the C core, as in the results above) when both ends have the core built and a CPU with SHA instructions, else `blake3` where both have the package, else `blake2b`.
   - `local` runs both ends on one host.
 
   Every option is described in [pgdelta/README.md](pgdelta/README.md).
